@@ -9,7 +9,7 @@ import { codexGlobalConfigPath } from './nativeMemory.ts'
 
 export interface PluginHook { key: string; source: string; pluginId?: string; currentHash: string; trustStatus: string; enabled: boolean; isManaged: boolean }
 type Rpc = (method: string, params: unknown) => Promise<any>
-export interface PluginTrustConfig { configPath: string; eventLogDir?: string; codexBin: string; cwd: string; env: NodeJS.ProcessEnv }
+export interface PluginTrustConfig { configPath: string; eventLogDir?: string; codexBin: string; cwd: string; env: NodeJS.ProcessEnv; clientName?: string }
 export const pluginTrustPath = (stateDir: string) => join(stateDir, 'codex-plugin-trust.json')
 export function readPluginAllowlist(path: string): string[] {
   if (!existsSync(path)) return []
@@ -34,7 +34,7 @@ export async function withCodexAppServer<T>(cfg: PluginTrustConfig, run: (rpc: R
   }
   try { return await runCodexAppServer(cfg, run) } finally { rmdirSync(lock) }
 }
-async function runCodexAppServer<T>(cfg: PluginTrustConfig, run: (rpc: Rpc) => Promise<T>): Promise<T> {
+export async function runCodexAppServer<T>(cfg: PluginTrustConfig, run: (rpc: Rpc) => Promise<T>): Promise<T> {
   const child = spawn(cfg.codexBin, ['app-server'], { cwd: cfg.cwd, env: cfg.env, stdio: ['pipe', 'pipe', 'pipe'] })
   child.stderr.resume()
   const lines = createInterface({ input: child.stdout })
@@ -63,7 +63,7 @@ async function runCodexAppServer<T>(cfg: PluginTrustConfig, run: (rpc: Rpc) => P
   try {
     return await Promise.race([
       (async () => {
-        await rpc('initialize', { clientInfo: { name: 'iapeer-hook-trust', version: '1' }, capabilities: { experimentalApi: true } })
+        await rpc('initialize', { clientInfo: { name: cfg.clientName ?? 'iapeer-hook-trust', version: '1' }, capabilities: { experimentalApi: true } })
         child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n')
         return run(rpc)
       })(),

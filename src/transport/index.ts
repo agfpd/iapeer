@@ -1546,6 +1546,7 @@ export interface ComposerQueuedDelivery {
   sessionToken: string
   /** OC07 — what the inflight ledger needs once the queued delivery lands. */
   inflight?: InflightInfo
+  validateSelection?: () => boolean
 }
 
 export interface ComposerQueueTryEnqueueArgs {
@@ -1557,6 +1558,7 @@ export interface ComposerQueueTryEnqueueArgs {
   /** Router-acceptance instant (formatSentAt) — the queued ACK's `ts` mirrors it. */
   sentAt?: string
   inflight?: InflightInfo
+  validateSelection?: () => boolean
 }
 
 export interface ComposerQueueRouteDeps {
@@ -1568,9 +1570,11 @@ export interface ComposerQueueRouteDeps {
   failAll?: (reason: string) => Promise<void>
 }
 
+type AgentRuntimeSelection = { runtime?: string; eligible: boolean; guard?: () => boolean }
+
 export interface RouteDeps {
   /** cfg-bound provider selector. Does not treat timeouts as provider failures. */
-  selectAgentRuntime?: (peer: PeerRecord, runtime?: string) => Result<{ runtime?: string; eligible: boolean }>
+  selectAgentRuntime?: (peer: PeerRecord, runtime: string | undefined, caller: ResolvedCaller) => Result<AgentRuntimeSelection> | Promise<Result<AgentRuntimeSelection>>
   /** Internal transfer preserves automatic routing provenance without exposing a tool flag. */
   failoverRetry?: boolean
   /** Original router send time; only the core transfer path may set this. */
@@ -1861,6 +1865,10 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
       // failure the exactly-once contract forbids). The head stayed queued during the composer poll-wait
       // above (still undelivered → failAll correctly fails it); it leaves the queue only at this commit.
       q.shift()
+      if (job.validateSelection && !job.validateSelection()) {
+        await notifyFailed(job, 'queued input was not delivered: Codex recovery evidence or route changed')
+        continue
+      }
       let delivered: Result<WarmReceipt>
       try {
         delivered = await deliver(job.target, job.envelope, job.peer.cwd)
@@ -1894,6 +1902,7 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
     tryEnqueue: async args => {
       if (closed) return err('composer delivery queue is closing; message NOT queued')
       if (!(await shouldQueue(args))) return null
+      if (args.validateSelection && !args.validateSelection()) return err('Codex recovery evidence or route changed; message NOT delivered')
       const token = sessionToken(args.target)
       if (!token) {
         return err(
@@ -1910,6 +1919,7 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
         enqueuedAtMs: monotonicMs(),
         sessionToken: token,
         ...(args.inflight ? { inflight: args.inflight } : {}),
+        ...(args.validateSelection ? { validateSelection: args.validateSelection } : {}),
       }
       const q = queues.get(args.target.address) ?? []
       q.push(job)
@@ -2077,10 +2087,13 @@ async function routeSendInner(
   }
   const explicitRuntime = runtime && caller.runtime !== 'core' && !deps.failoverRetry
   let failoverEligible = !!deps.failoverRetry
+  let validateSelection: (() => boolean) | undefined
+  const staleSelection = () => err('Codex recovery evidence or route changed; message NOT delivered')
   if (deps.selectAgentRuntime && !deps.coreNotice && !deps.wakeContinueWork && !deps.isLaunchdManaged?.(personality)) {
-    const selected = deps.selectAgentRuntime(peer, runtime)
+    const selected = await deps.selectAgentRuntime(peer, runtime, caller)
     if (!selected.ok) return selected
     runtime = selected.value.runtime
+    validateSelection = selected.value.guard
     failoverEligible ||= selected.value.eligible
   }
 
@@ -2163,6 +2176,7 @@ async function routeSendInner(
   // window per task. Self-send is refused up front (a worker enqueueing to itself
   // would deadlock its own die-after-reply reap on a forever-non-empty queue).
   if (deps.ephemeral?.isEphemeral(peer.cwd)) {
+    if (validateSelection && !validateSelection()) return staleSelection()
     if (caller.personality === peer.personality) return err('cannot send to self')
     return deps.ephemeral.deliver({ peer, envelope, topic, runtime, sentAt,
       ...(deps.failoverRetry && deps.failoverQueueAtMs !== undefined ? { failoverQueueAtMs: deps.failoverQueueAtMs } : {}),
@@ -2179,8 +2193,10 @@ async function routeSendInner(
     // target must still obey the domain guard even though selection is exact).
     const liveGuard = telegramSenderGuard(caller, target.value.runtime, personality)
     if (!liveGuard.ok) return liveGuard
-    const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: target.value, envelope, topic, sentAt, inflight: inflightInfo })
+    if (validateSelection && !validateSelection()) return staleSelection()
+    const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: target.value, envelope, topic, sentAt, inflight: inflightInfo, validateSelection })
     if (queued) return queued
+    if (validateSelection && !validateSelection()) return staleSelection()
     // peer.cwd enables the Ф-B transcript-mtime liveness probe (busy-session case).
     // deliverWarm is HOST-AWARE (spawn-flip Ф0b-2): a supervisor-hosted target delivers over its
     // socket, any other target keeps the tmux path. Flag-off → byte-identical to deliverViaTmux.
@@ -2210,6 +2226,7 @@ async function routeSendInner(
   }
 
   // MISS — peer offline.
+  if (validateSelection && !validateSelection()) return staleSelection()
   if (!deps.wake) return target // Ф1: explicit offline, no wake
   // LAUNCHD-REVIVE RETRY: a launchd-managed target the daemon can't wake (H4) but launchd
   // KeepAlive WILL revive — a MISS here is almost always a transient RESTART WINDOW (router
@@ -2259,7 +2276,7 @@ async function routeSendInner(
     return err(`peer "${personality}" offline and wake failed: ${woke.reason ?? 'unknown'}`)
   }
   // verify-before-act: re-resolve the now-live target before declaring success.
-  const live = resolvePeerDeliveryTarget(personality, woke.runtime, peer)
+  const live = resolvePeerDeliveryTarget(personality, woke.runtime, peer, env)
   if (!live.ok) {
     return err(`woke "${personality}" but the session is not live (verify-before-act): ${live.error.message}`)
   }
@@ -2277,8 +2294,10 @@ async function routeSendInner(
   // a false ok:true — the class the contract forbids. A delivery failure here is
   // surfaced loudly (false-FAIL over false-OK).
   if (woke.taskDelivered === false) {
-    const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: live.value, envelope, topic, sentAt, inflight: inflightInfo })
+    if (validateSelection && !validateSelection()) return staleSelection()
+    const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: live.value, envelope, topic, sentAt, inflight: inflightInfo, validateSelection })
     if (queued) return queued
+    if (validateSelection && !validateSelection()) return staleSelection()
     const delivered = await deliverWarm(live.value, envelope, peer.cwd, {}, env)
     if (!delivered.ok) return delivered
     noteTopic(deps, live.value.address, topic)

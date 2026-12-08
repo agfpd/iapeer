@@ -11,7 +11,10 @@ import { appendLifecycleEvent } from './eventlog.ts'
 import { readFirstLine } from '../launch/adapters/transcriptTail.ts'
 
 type Config = Pick<LifecycleConfig, 'stateDir'> & Partial<Pick<LifecycleConfig, 'eventLogDir'>>
-interface AuthIdentity { key: string; home: string; modifiedAtMs: number }
+interface AuthIdentity { key: string; home: string; modifiedAtMs: number; accountId: string; path: string; pathEnv?: string }
+export interface CodexUsageAuth {
+  key: string; accountId: string; accessToken: string; revision: string; home: string; pathEnv?: string
+}
 
 /** Unknown/unsupported auth is NOT evidence that two endpoints share an account.
  * Only the observed file-based ChatGPT mode is supported; no tokens leave memory.
@@ -21,7 +24,8 @@ function accountIdentity(cwd: string, env: NodeJS.ProcessEnv): AuthIdentity | un
   const local = readLaunchEnv(cwd, 'codex')
   const effective = { ...env, ...readHostLaunchEnv('codex', { env }), ...local.env }
   // Inline config/profile/provider overrides cannot be attributed from auth.json alone.
-  if (local.startArgs.length || effective.OPENAI_API_KEY || effective.OPENAI_BASE_URL) return
+  if (local.startArgs.length || effective.OPENAI_API_KEY || effective.OPENAI_BASE_URL ||
+      effective.CODEX_API_KEY || effective.CODEX_ACCESS_TOKEN) return
   const home = effective.CODEX_HOME || (effective.HOME ? join(effective.HOME, '.codex') : undefined)
   if (!home || !isAbsolute(home)) return
   try {
@@ -39,37 +43,44 @@ function accountIdentity(cwd: string, env: NodeJS.ProcessEnv): AuthIdentity | un
     // to conflate. The subject is a non-secret identity claim, not the JWT itself.
     const subject = JSON.parse(Buffer.from(a.tokens.id_token.split('.')[1], 'base64url').toString()).sub
     if (typeof subject !== 'string' || !subject) return
-    return { key: createHash('sha256').update(JSON.stringify(['codex', a.auth_mode, a.tokens.account_id, subject])).digest('hex'), home, modifiedAtMs: statSync(path).mtimeMs }
+    return { key: createHash('sha256').update(JSON.stringify(['codex', a.auth_mode, a.tokens.account_id, subject])).digest('hex'), home, modifiedAtMs: statSync(path).mtimeMs, accountId: a.tokens.account_id, path, pathEnv: effective.PATH }
   } catch { return }
 }
 const pathFor = (cfg: Config, key: string) => join(cfg.stateDir, 'failover', 'accounts', `${key}.json`)
-interface AccountPark { eventAtMs: number; resetsAtMs: number; sourceIdentity: string; blockedPeers: string[]; clearedAtMs?: number }
+export interface AccountPark { eventAtMs: number; resetsAtMs: number; sourceIdentity: string; blockedPeers: string[]; clearedAtMs?: number }
 function readPark(cfg: Config, key: string): AccountPark | undefined {
   try { return JSON.parse(readFileSync(pathFor(cfg, key), 'utf8')) } catch { return }
 }
-export function recordAccountLimit(cfg: Config, d: MuteDetection, env: NodeJS.ProcessEnv, now = Date.now()): boolean {
-  if (d.runtime !== 'codex' || d.errorType !== 'usage_limit_exceeded' || !Number.isFinite(d.resetsAtMs) || d.resetsAtMs! <= Math.max(d.atMs, now)) return false
+export function codexFailureAccountKey(d: MuteDetection, env: NodeJS.ProcessEnv): string | undefined {
+  if (d.runtime !== 'codex' || d.errorType !== 'usage_limit_exceeded') return
   const auth = accountIdentity(d.cwd, env)
   // A login/refresh after the event is not proof of the historical account. A
   // rollout from another CODEX_HOME is also not attributable to this auth file.
-  if (!auth || auth.modifiedAtMs > d.atMs || !d.file || !resolve(d.file).startsWith(resolve(auth.home, 'sessions') + '/')) return false
+  if (!auth || auth.modifiedAtMs > d.atMs || !d.file || !resolve(d.file).startsWith(resolve(auth.home, 'sessions') + '/')) return
   try {
     const meta = JSON.parse(readFirstLine(d.file) ?? 'null')
     const startedAt = Date.parse(meta?.payload?.timestamp)
     if (meta?.type !== 'session_meta' || !d.sessionId ||
         (meta.payload.session_id ?? meta.payload.id) !== d.sessionId ||
-        !Number.isFinite(startedAt) || startedAt > d.atMs || auth.modifiedAtMs > startedAt) return false
-  } catch { return false }
-  const old = readPark(cfg, auth.key)
+        !Number.isFinite(startedAt) || startedAt > d.atMs || auth.modifiedAtMs > startedAt) return
+    return auth.key
+  } catch { return }
+}
+
+export function recordAccountLimit(cfg: Config, d: MuteDetection, env: NodeJS.ProcessEnv, now = Date.now()): boolean {
+  if (!Number.isFinite(d.resetsAtMs) || d.resetsAtMs! <= Math.max(d.atMs, now)) return false
+  const key = codexFailureAccountKey(d, env)
+  if (!key) return false
+  const old = readPark(cfg, key)
   if (old && old.eventAtMs >= d.atMs) return false
   const blockedPeers = readPeersIndex({ env }).peers.filter(p =>
     p.intelligence === 'artificial' && p.runtimes.includes('codex') &&
     readPeerProfile(p.cwd)?.failover !== false && !existsSync(join(cfg.stateDir, `codex-${p.personality}.stopped`)) &&
-    accountIdentity(p.cwd, env)?.key === auth.key).map(p => p.personality).sort()
+    accountIdentity(p.cwd, env)?.key === key).map(p => p.personality).sort()
   mkdirSync(join(cfg.stateDir, 'failover', 'accounts'), { recursive: true, mode: 0o700 })
   const park: AccountPark = { eventAtMs: d.atMs, resetsAtMs: d.resetsAtMs!, sourceIdentity: `${d.runtime}-${d.personality}`, blockedPeers }
-  writeFileAtomic(pathFor(cfg, auth.key), JSON.stringify(park) + '\n')
-  appendLifecycleEvent(cfg.eventLogDir, { ev: 'account-park', runtime: 'codex', account_key: auth.key, resetAt: new Date(park.resetsAtMs).toISOString(), source: park.sourceIdentity, blocked_peers: blockedPeers.join(',') }, { env })
+  writeFileAtomic(pathFor(cfg, key), JSON.stringify(park) + '\n')
+  appendLifecycleEvent(cfg.eventLogDir, { ev: 'account-park', runtime: 'codex', account_key: key, resetAt: new Date(park.resetsAtMs).toISOString(), source: park.sourceIdentity, blocked_peers: blockedPeers.join(',') }, { env })
   return true
 }
 /** Observe expiry on the next supervisor tick (selection itself expires at the
@@ -85,6 +96,43 @@ export function expireAccountLimits(cfg: Config, env: NodeJS.ProcessEnv, now = D
     rmSync(pathFor(cfg, key), { force: true })
   }
 }
+export function activeCodexAccountPark(cfg: Config, cwd: string, now: number, env: NodeJS.ProcessEnv): (AccountPark & { key: string }) | undefined {
+  const auth = accountIdentity(cwd, env)
+  if (!auth) return
+  const park = readPark(cfg, auth.key)
+  if (park && park.clearedAtMs === undefined && Number.isFinite(park.eventAtMs) &&
+      Number.isFinite(park.resetsAtMs) && park.resetsAtMs > now && typeof park.sourceIdentity === 'string') {
+    return { ...park, key: auth.key }
+  }
+}
+
+/** Short-lived, in-memory snapshot for the native read. Never hand a helper a
+ * refresh token or let it write to the endpoint's real Codex home. */
+export function snapshotCodexUsageAuth(cwd: string, env: NodeJS.ProcessEnv): CodexUsageAuth | undefined {
+  const auth = accountIdentity(cwd, env)
+  if (!auth) return
+  try {
+    const raw = readFileSync(auth.path, 'utf8')
+    const doc = JSON.parse(raw)
+    const { account_id, id_token, access_token } = doc.tokens ?? {}
+    const claims = (jwt: string) => JSON.parse(Buffer.from(jwt.split('.')[1]!, 'base64url').toString())
+    const id = claims(id_token)
+    const token = claims(access_token)
+    const subject = id.sub
+    const idUser = id['https://api.openai.com/auth']?.chatgpt_user_id
+    const tokenAuth = token['https://api.openai.com/auth']
+    // Auth is supplied to the helper through the native in-memory external-auth
+    // RPC. Bind that access token to the same user and workspace as the file identity.
+    if (!idUser || tokenAuth?.chatgpt_user_id !== idUser || tokenAuth?.chatgpt_account_id !== account_id ||
+        token.sub !== subject) return
+    const key = createHash('sha256').update(JSON.stringify(['codex', doc.auth_mode, account_id, subject])).digest('hex')
+    if (key !== auth.key || doc.OPENAI_API_KEY || typeof access_token !== 'string' || !access_token) return
+    return { key, accountId: auth.accountId, home: auth.home, pathEnv: auth.pathEnv,
+      revision: createHash('sha256').update(raw).digest('hex'),
+      accessToken: access_token }
+  } catch { return }
+}
+
 export function accountLimitActive(cfg: Config, cwd: string, runtime: string, now: number, env: NodeJS.ProcessEnv): boolean {
   if (runtime !== 'codex') return false
   const auth = accountIdentity(cwd, env)

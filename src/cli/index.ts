@@ -37,7 +37,6 @@ import {
   routeControl,
   routeSend,
   waitForCompactDone,
-  type WakeFn,
 } from '../transport/index.ts'
 import {
   attachPeer,
@@ -1700,9 +1699,6 @@ export interface SendOptions extends CliEnvOptions {
   og?: string
 }
 
-const cliWake: WakeFn = req =>
-  wakeOrSpawn({ personality: req.personality, runtime: req.runtime, topic: req.topic, task: req.task, ...(req.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) })
-
 export async function sendMessage(
   opts: SendOptions,
 ): Promise<{ ok: true; delivered_to: { personality: string; runtime: string }; queued?: boolean; queueDepth?: number; pending?: true; pendingReason?: string; acceptance?: 'pending'; deliveryId?: string; unconfirmed?: true }> {
@@ -1716,10 +1712,10 @@ export async function sendMessage(
   // unawaited in-process wake would die with it; the daemon's supervise-tick
   // drain scan (≤60 s) picks the queue up — the EXISTING retry path for failed
   // kicks, not a new mechanism.
-  const { makeArmEphemeralOnDelivered, makeEphemeralRouteDeps, makeNoteInflight, makeNoteLiveTopic } = await import('../daemon/main.ts')
+  const { makeArmEphemeralOnDelivered, makeEphemeralRouteDeps, makeNoteInflight, makeNoteLiveTopic, makeWakeFn } = await import('../daemon/main.ts')
   const cfg = loadLifecycleConfig(env)
   const t0 = Date.now()
-  const { selectFailoverRuntime } = await import('../lifecycle/failover.ts')
+  const { makeInboundRuntimeSelector } = await import('../daemon/quotaRecovery.ts')
   const result = await routeSend(
     caller,
     {
@@ -1733,9 +1729,9 @@ export async function sendMessage(
     // through the CLI fallback must update the target's .topic marker too, or a
     // daemon-restart-window send re-opens the stale-marker false-fresh.
     {
-      wake: cliWake,
+      wake: makeWakeFn(cfg, env),
       env,
-      selectAgentRuntime: (peer, rt) => selectFailoverRuntime(cfg, peer, rt, Date.now(), [], env),
+      selectAgentRuntime: makeInboundRuntimeSelector(cfg, env),
       ephemeral: makeEphemeralRouteDeps(cfg, env, () => {}),
       noteLiveTopic: makeNoteLiveTopic(cfg, env),
       // CLI-path parity: the idle-proxy floor (В7) and the inflight ledger (OC07) — the daemon tick

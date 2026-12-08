@@ -119,6 +119,25 @@ Recovery makes the configured default eligible for subsequent messages; it does
 not replay, migrate or interrupt work already assigned to a fallback. Quarantined
 native sessions remain quarantined after provider recovery and daemon restart.
 
+When an ordinary presence message from a registered natural peer has no
+available route, the router may check an active Codex account park using
+Codex App Server's read-only `account/rateLimits/read`. It never does this
+for timer, autonomous, continuation, or failover replay traffic. CLI and
+MCP share one per-account usage read, with a 20-second crash lease and bounded
+10–120 second backoff after an unconfirmed read. The check is demand-driven
+and requires a native App Server that supplies an identity-validated response.
+A successful read must affirm `ordinaryUsageAllowed` for the effective account;
+absent, negative, conflicting or model-specific quota evidence does not unlock it.
+A positive read admits natural inputs only for the observed account park
+generation and attributable endpoint refusals no newer than that park. The
+local cache stores the account hash, park generation, and admission state,
+not credentials or messages; superseding refusal evidence invalidates it.
+The check does not clear a park file or change custody, quarantine, session
+ownership, or continuation scheduling.
+The original input follows normal routing and delivery confirmation, without
+a synthetic turn or a second dispatch. A blocked input is not queued.
+An ordinary-usage permission is not proof that the model executed a turn.
+
 After an owner resets quota early, `iapeer provider-clear <peer> <runtime>` opens
 that endpoint and its positively identified account for subsequent selection.
 It preserves refusal timestamps (dedup), quarantine and task custody. Account

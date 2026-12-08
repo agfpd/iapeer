@@ -82,7 +82,7 @@ export function hasFailoverFresh(cfg: Config, identity: string): boolean {
 export function clearFailoverFresh(cfg: Config, identity: string): void {
   rmSync(join(root(cfg), `${identity}.fresh.json`), { force: true })
 }
-export function selectFailoverRuntime(cfg: Config, peer: PeerRecord, explicit?: string, now = Date.now(), excluded: readonly string[] = [], env: NodeJS.ProcessEnv = {}): Result<{ runtime?: string; eligible: boolean }> {
+export function selectFailoverRuntime(cfg: Config, peer: PeerRecord, explicit?: string, now = Date.now(), excluded: readonly string[] = [], env: NodeJS.ProcessEnv = {}, quotaPermission?: (failure: ProviderFailure | undefined) => boolean): Result<{ runtime?: string; eligible: boolean }> {
   if (peer.intelligence !== 'artificial' || getAdapter(explicit ?? peer.runtime).kind !== 'tui') return ok({ runtime: explicit, eligible: false })
   const enabled = failoverEnabled(peer.cwd)
   const eligible = enabled && (!explicit || explicit === peer.runtime)
@@ -95,8 +95,10 @@ export function selectFailoverRuntime(cfg: Config, peer: PeerRecord, explicit?: 
     // While ownership is moving, no fresh task may slip into the failed hosting.
     if (existsSync(join(root(cfg), `${identity}.claim.json`))) continue
     const failure = providerFailure(cfg, identity)
-    if (eligible && failure && failure.retryAtMs > now) continue
-    if (eligible && accountLimitActive(cfg, peer.cwd, runtime, now, env)) continue
+    const blockedFailure = failure && failure.retryAtMs > now ? failure : undefined
+    if (eligible && (blockedFailure || accountLimitActive(cfg, peer.cwd, runtime, now, env))) {
+      if (runtime !== 'codex' || !quotaPermission?.(blockedFailure)) continue
+    }
     return ok({ runtime, eligible })
   }
   return err(`peer "${peer.personality}" has no available agent runtime (stopped or provider refusal); message NOT delivered`)

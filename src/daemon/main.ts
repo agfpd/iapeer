@@ -92,8 +92,9 @@ import { processAcceptance } from './acceptance.ts'
 import { readAcceptance, writeAcceptance } from '../launch/acceptanceStore.ts'
 import { inflightAcceptanceId, readInflight } from '../lifecycle/inflight.ts'
 import { hostRunDir, hostSessionAlive, hostSessionToken } from '../launch/ptyHost.ts'
-import { recordFailoverTask, recordProviderFailure, selectFailoverRuntime, sessionQuarantined } from '../lifecycle/failover.ts'
+import { recordFailoverTask, recordProviderFailure, sessionQuarantined } from '../lifecycle/failover.ts'
 import { processFailovers } from './failover.ts'
+import { makeInboundRuntimeSelector } from './quotaRecovery.ts'
 
 /** Default TCP loopback port for the always-on router. Real http MCP clients
  *  (claude/codex `--transport http <url>`) bind to a fixed URL, so production needs
@@ -717,7 +718,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
     noteDelivered: identity => setLastDelivered(cfg, identity),
     // OC07 — confirmed delivery to an agent endpoint → inflight ledger (redelivered if its session dies first).
     noteInflight,
-    selectAgentRuntime: (peer, rt) => selectFailoverRuntime(cfg, peer, rt, Date.now(), [], env),
+    selectAgentRuntime: makeInboundRuntimeSelector(cfg, env),
     // Busy-human-composer queue: fast queued ack, async drain, fail all pending
     // on daemon close/update so a queued envelope is never silently lost.
     composerQueue,
