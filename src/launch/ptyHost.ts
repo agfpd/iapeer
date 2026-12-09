@@ -180,6 +180,7 @@ export function listHostedPeers(env: NodeJS.ProcessEnv = process.env, runDir = h
 export interface HostStartResult {
   ok: boolean
   error?: string
+  started?: boolean
 }
 
 /**
@@ -215,7 +216,7 @@ export async function startPtyHost(b: {
         rows: HOST_ROWS,
       },
     })
-    return r.state === 'failed' ? { ok: false, error: r.detail ?? 'supervisor host failed to come up' } : { ok: true }
+    return r.state === 'failed' ? { ok: false, error: r.detail ?? 'supervisor host failed to come up' } : { ok: true, started: r.state === 'started' }
   } catch (e) {
     return { ok: false, error: `pty-host bringup threw: ${(e as Error).message}` }
   }
@@ -229,7 +230,8 @@ export const BOOT_MODAL_STABLE_SECS = 20
 /** Outcome of waitHostReady. `bootModal` ⇔ the wait was cut short by an unrecognized modal. */
 export type HostReadyOutcome =
   | { ready: true }
-  | { ready: false; bootModal?: { content: string; option1: string } }
+  | { ready: false; reason: 'host-not-live' | 'deadline'; bootModal?: never }
+  | { ready: false; reason: 'boot-modal'; bootModal: { content: string; option1: string } }
 
 /**
  * Generic boot-time modal fallback for a select the adapter's unknownBlockingModal does not parse
@@ -279,7 +281,7 @@ export async function waitHostReady(
   // session (the first message is then lost). See readyGateModel.loadPaneLogModel.
   for (let i = 0; i < iters; i++) {
     await sleep(2000)
-    if (!(seam.alive ? seam.alive() : hostSessionAlive(b.identity, b.env))) return { ready: false }
+    if (!(seam.alive ? seam.alive() : hostSessionAlive(b.identity, b.env))) return { ready: false, reason: 'host-not-live' }
     const view = seam.viewport ? await seam.viewport() : await paneLogViewport(log, HOST_COLS, HOST_ROWS, b.paneLogStartByte ?? 0)
     if (!view) continue
     if (b.adapter.isInputReady(view, b.approvalMode)) return { ready: true }
@@ -287,9 +289,9 @@ export async function waitHostReady(
     const found = known && known.length ? null : (b.adapter.unknownBlockingModal?.(view) ?? genericBootPrompt(view))
     if (!found) { modal = null; continue }
     if (!modal || modal.content !== found.content) { modal = { ...found, since: now() }; continue }
-    if (now() - modal.since >= stableMs) return { ready: false, bootModal: { content: modal.content, option1: modal.option1 } }
+    if (now() - modal.since >= stableMs) return { ready: false, reason: 'boot-modal', bootModal: { content: modal.content, option1: modal.option1 } }
   }
-  return { ready: false }
+  return { ready: false, reason: 'deadline' }
 }
 
 /** Deliver the first/next message to the hosted session over its supervisor socket. */

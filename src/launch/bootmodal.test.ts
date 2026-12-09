@@ -40,7 +40,7 @@ describe('boot fail-fast on an unrecognized modal', () => {
     const d = clock()
     const dead = await waitHostReady({ identity: 'codex-x', logDir: '/nonexistent', adapter: codexAdapter, bootDeadlineSecs: 60 },
       d.sleep, d.now, { alive: () => d.now() < 20_000, viewport: async () => loading })
-    expect(dead.ready).toBe(false); expect(d.now()).toBe(20_000)
+    expect(dead).toEqual({ ready: false, reason: 'host-not-live' }); expect(d.now()).toBe(20_000)
   })
   test('genericBootPrompt: select footer + cursor row → modal; a booting composer is not', () => {
     expect(genericBootPrompt(UNKNOWN)?.option1).toBe('Keep going')
@@ -77,14 +77,14 @@ describe('boot fail-fast on an unrecognized modal', () => {
       { identity: 'claude-x', logDir: '/nonexistent', adapter: claudeAdapter, bootDeadlineSecs: 60, modalStableSecs: 20 },
       c.sleep, c.now, { alive: () => true, viewport: async () => UNKNOWN.replace('Choose', `Choose ${n++}`) },
     )
-    expect(r).toEqual({ ready: false }) // ran to the deadline, no bootModal
+    expect(r).toEqual({ ready: false, reason: 'deadline' }) // ran to the deadline, no bootModal
     const known = 'Resume this ' + 'conversation?\n  ❯ 1. Resume\n    2. Start a new ' + 'conversation\n  Enter to confirm · Esc to resume'
     const c2 = clock()
     const r2 = await waitHostReady(
       { identity: 'claude-x', logDir: '/nonexistent', adapter: claudeAdapter, bootDeadlineSecs: 60, modalStableSecs: 20 },
       c2.sleep, c2.now, { alive: () => true, viewport: async () => known },
     )
-    expect(r2).toEqual({ ready: false })
+    expect(r2).toEqual({ ready: false, reason: 'deadline' })
   })
 
   test('ready wins immediately', async () => {

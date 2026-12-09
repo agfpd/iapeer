@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, statSync } from 'fs'
 import { dirname } from 'path'
 import { type Runtime } from '../core/constants.ts'
 import { buildLaunchInvocation } from './invocation.ts'
+import { codexBootFailure } from './bootFailure.ts'
 import { deliverHosted, hostSessionAlive, hostSessionToken, killPtyHost, markHostReady, startPtyHost, waitHostReady } from './ptyHost.ts'
 import { appendLifecycleEvent } from '../lifecycle/eventlog.ts'
 import { claudeAdapter } from './adapters/claude.ts'
@@ -228,7 +229,8 @@ export const launch: LaunchFn = async (
     // session's last frame, which (a `❯ ready` row) would satisfy isInputReady before the fresh runtime
     // has painted → a premature deliver into a still-booting session → the first message is LOST and the
     // model never produces a turn. Captured here, before startPtyHost spawns the writer (single writer).
-    const paneLogStartByte = existsSync(paneLogPath) ? statSync(paneLogPath).size : 0
+    const paneLogBefore = statSync(paneLogPath, { throwIfNoEntry: false })
+    const paneLogStartByte = paneLogBefore?.size ?? 0
     const host = await startPtyHost({
       identity,
       runtime: spec.runtime,
@@ -277,6 +279,7 @@ export const launch: LaunchFn = async (
       // BOOT: the supervisor's boot-driver dismisses startup dialogs internally; wait for the input
       // surface via the pane-log model, then deliver over the socket + ready-gate on a model turn —
       // the SAME shape as the tmux boot/deliver/ready-gate below, with host equivalents.
+      const bootStartedAt = Date.now()
       const hostReady = await waitHostReady(
         { identity, logDir: cfg.logDir, adapter, bootDeadlineSecs: cfg.bootDeadlineSecs, modalStableSecs: cfg.bootModalSecs, paneLogStartByte, approvalMode: spec.approvalMode, env },
         sleep,
@@ -289,12 +292,20 @@ export const launch: LaunchFn = async (
         return { ...fail(identity, `unknown-boot-modal (hosted: an unrecognized dialog blocks the boot — "${first.slice(0, 120)}"; option 1: "${hostReady.bootModal.option1.slice(0, 80)}")`), bootModal: hostReady.bootModal }
       }
       if (!hostReady.ready) {
+        const currentToken = hostSessionToken(identity, env)
+        const cause = hostReady.reason === 'host-not-live' && spec.runtime === 'codex' &&
+          host.started && (!currentToken || currentToken === hostingToken)
+          ? codexBootFailure(paneLogPath, paneLogBefore) : undefined
+        appendLifecycleEvent(cfg.exitLogDir, {
+          ev: 'hosted-boot-failed', identity, phase: hostReady.reason, cause, ms: Date.now() - bootStartedAt,
+        }, { env })
         // Tear the host down: a process that never painted its input surface (hung before main —
         // codex in dyld, 18.10) otherwise lived on under a healthy supervisor, read as ● by list and
         // «live» by delivery, and swallowed a message with a false ok. Gone, the ledger redelivers its
         // entries to the next session.
-        killPtyHost(identity, env, { reason: 'launch-never-ready' })
-        return fail(identity, 'never-became-ready (hosted: supervisor input surface not ready)')
+        if (hostingToken && currentToken === hostingToken) killPtyHost(identity, env, { reason: 'launch-never-ready' })
+        return fail(identity, `never-became-ready (hosted: ${cause ?? (hostReady.reason === 'host-not-live'
+          ? 'supervisor no longer live' : 'input surface readiness deadline')})`)
       }
       markHostReady(identity, env, hostingToken)
       if (firstMessage.trim().length === 0) return ready(identity) // bare bring-up — no message to deliver

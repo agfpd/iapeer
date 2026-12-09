@@ -1,10 +1,62 @@
 import { test, expect } from 'bun:test'
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, appendFileSync, renameSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startSupervisorDaemon, killSession, sessionAlive } from '../supervisor/index.ts'
 import { backfillHostReady, hostRunDir, hostSessionReady } from './ptyHost.ts'
 import { getAdapter, launch } from './index.ts'
+import { codexBootFailure } from './bootFailure.ts'
+
+const routingError = (kind: 'failed' | 'timed out') =>
+  `Error: account/read failed: account/read failed: workspace routing discovery ${kind} (code -32603)`
+
+test('diagnoses only the terminal routing failure in current pane bytes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'iap-boot-log-'))
+  const path = join(root, 'pane.log')
+  try {
+    writeFileSync(path, routingError('timed out') + '\r\n')
+    const before = statSync(path)
+    expect(codexBootFailure(path, before)).toBeUndefined()
+    appendFileSync(path, 'new boot, no error\r\n')
+    expect(codexBootFailure(path, before)).toBeUndefined()
+    appendFileSync(path, '\x1b[?25h' + routingError('timed out') + '\r\n\x1b[0m')
+    expect(codexBootFailure(path, before)).toBe('codex-workspace-routing-timeout')
+    appendFileSync(path, 'later runtime output\r\n')
+    expect(codexBootFailure(path, before)).toBeUndefined()
+    renameSync(path, path + '.1')
+    writeFileSync(path, 'x'.repeat(before.size) + '\n' + routingError('failed') + '\r\n')
+    expect(codexBootFailure(path, before)).toBeUndefined()
+    expect(codexBootFailure(path)).toBe('codex-workspace-routing-failed')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('real hosted Codex-style child exit reports routing failure without submitting input', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'iap-boot-routing-'))
+  const env = { ...process.env, HOME: root, IAPEER_ROOT: root }
+  const runDir = hostRunDir(env)
+  const shim = join(root, 'codex-fixture')
+  const identity = 'codex-routing'
+  const payload = 'NEVER-SUBMIT-BOOT-PAYLOAD'
+  writeFileSync(shim, `#!/bin/sh\nprintf '› Ask Codex to do anything\\r\\n'\nsleep 1\nprintf 'secret-not-for-logs\\r\\n${routingError('failed')}\\r\\n'\nexit 1\n`, { mode: 0o700 })
+  try {
+    const result = await launch({ identity, runtime: 'codex', personality: 'routing', cwd: root, intelligence: 'artificial', socketPath: join(root, 'unused.sock'), resume: false }, getAdapter('codex'), payload, {
+      env, codexBin: shim, claudeBin: 'claude', sockDir: root, logDir: root, exitLogDir: root, bootDeadlineSecs: 30, readyGateSecs: 1,
+    })
+    expect(result.status).toBe('FAILED')
+    expect(result.reason).toBe('never-became-ready (hosted: codex-workspace-routing-failed)')
+    expect(readFileSync(join(root, 'exits.log'), 'utf8')).toContain('dead_status=1')
+    const lifecycle = readFileSync(join(root, 'lifecycle.log'), 'utf8')
+    expect(lifecycle).toContain('ev=hosted-boot-failed')
+    expect(lifecycle).toContain('phase=host-not-live cause=codex-workspace-routing-failed')
+    expect(lifecycle).not.toContain('secret-not-for-logs')
+    expect(readFileSync(join(root, identity + '.log'), 'utf8')).not.toContain(payload)
+    expect(hostSessionReady(identity, env)).toBe(false)
+  } finally {
+    killSession(runDir, identity, { reason: 'readiness-test-cleanup' })
+    await Bun.sleep(200)
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 10000)
 
 test('legacy migration proves THIS emulator; stale shared log cannot make a pre-main hang ready', async () => {
   const root = mkdtempSync(join(tmpdir(), 'iap-ready-'))
@@ -49,7 +101,7 @@ test('native bring-up timeout tears down the live supervisor, not just returns F
       env, codexBin: shim, claudeBin: 'claude', sockDir: root, logDir: root, bootDeadlineSecs: 1, readyGateSecs: 1,
     })
     expect(result.status).toBe('FAILED')
-    expect(result.reason).toContain('never-became-ready')
+    expect(result.reason).toBe('never-became-ready (hosted: input surface readiness deadline)')
     await Bun.sleep(300)
     expect(sessionAlive(runDir, identity)).toBe(false)
     expect(hostSessionReady(identity, env)).toBe(false)

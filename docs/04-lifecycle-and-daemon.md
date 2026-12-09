@@ -120,6 +120,14 @@ an abandoned never-ready hosting under the wake lock. Process-control verbs can 
 Migration of existing agent sessions checks their current host emulator (or native control ping),
 not old pane-log bytes and not merely a live PID.
 
+Non-modal failures at the hosted input gate log `hosted-boot-failed` with `phase=host-not-live`
+or `phase=deadline`. For Codex, a final `account/read` workspace-routing error in the current
+boot's pane log can add `cause=codex-workspace-routing-timeout` or
+`cause=codex-workspace-routing-failed`; the same label appears in the sender's
+`never-became-ready` error. This identifies where Codex stopped, not why routing discovery failed.
+No first message has been submitted at this gate. This diagnostic does not change routing or retry
+policy. Correlate with `exits.log` for the process status or signal.
+
 Before killing the runtime, the supervisor snapshots its descendants and kills **every live descendant**,
 whatever its terminal or process group: stdio MCP launchers, and the runtime's tool processes, whose
 shells are setsid children without a terminal (Claude Code's Bash tool, Codex exec). Ownership is
