@@ -296,6 +296,13 @@ export const launch: LaunchFn = async (
         killPtyHost(identity, env, { reason: 'launch-never-ready' })
         return fail(identity, 'never-became-ready (hosted: supervisor input surface not ready)')
       }
+      if (firstMessage.trim() && cfg.beforeFirstInput) {
+        try { cfg.beforeFirstInput() }
+        catch {
+          if (hostingToken === hostSessionToken(identity, env)) killPtyHost(identity, env, { reason: 'first-input-checkpoint-failed' })
+          return fail(identity, 'cannot save first-input checkpoint; nothing submitted')
+        }
+      }
       markHostReady(identity, env, hostingToken)
       if (firstMessage.trim().length === 0) return ready(identity) // bare bring-up — no message to deliver
       // В18 — snap the ready-gate baseline AFTER boot, not before. newestActivityMtime is a raw
@@ -329,7 +336,8 @@ export const launch: LaunchFn = async (
       while (Date.now() < readyDeadline) {
         await sleep(2000)
         if (!hostSessionAlive(identity, env)) return fail(identity, 'hosted session vanished during ready-gate')
-        if ((adapter.newestActivityMtime(cwd, { personality: spec.personality, env }) ?? 0) > baselineMtime) return ready(identity)
+        if (cfg.confirmFirstInput ? cfg.confirmFirstInput() :
+          (adapter.newestActivityMtime(cwd, { personality: spec.personality, env }) ?? 0) > baselineMtime) return ready(identity)
       }
       return fail(identity, 'model-did-not-process-task (hosted: no activity advance after delivery)')
     }

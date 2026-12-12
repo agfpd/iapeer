@@ -1,0 +1,343 @@
+import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { request, type IncomingMessage, type ServerResponse } from 'node:http'
+import { MAX_MESSAGE_LEN } from '../core/constants.ts'
+import { err, ok, type Result } from '../core/errors.ts'
+import { parseSessionName } from '../core/socket.ts'
+import { hostRunDir, hostSessionReady, hostSessionToken, hostStartedMs } from '../launch/ptyHost.ts'
+import { sessionAlive } from '../supervisor/client.ts'
+import { listAcceptance, readAcceptance } from '../launch/acceptanceStore.ts'
+import { continuityRetirementPath, fenceHost } from '../supervisor/reload.ts'
+import { findPeer, readPeersIndex } from '../registry/index.ts'
+import { isEphemeralPeer, isLaunchdManaged, isStopped, hasNewEager, wakeOrSpawn, withWakeLock, type LifecycleConfig } from '../lifecycle/index.ts'
+import { readLimitPark } from '../lifecycle/limitpark.ts'
+import { listFailoverTasks, saveFailoverTask } from '../lifecycle/failover.ts'
+import { inflightAcceptanceId, readInflight, recordInflight, settleFailoverInflight, unfinishedInflight, type InflightEntry } from '../lifecycle/inflight.ts'
+import { continuityIdentities, continuityOriginalPath, readContinuity, saveContinuity, saveContinuityOriginal, type Continuity } from '../lifecycle/continuityStore.ts'
+import { appendLifecycleEvent } from '../lifecycle/eventlog.ts'
+import { compactDoneBaseline, deliveryCompleted, deliveryLanded, deliveryProcessed, type RouteDeps } from '../transport/index.ts'
+import { SELF_FRESH_PATH } from './index.ts'
+
+export interface FreshRequest { identity: string; hosting: string; message?: string }
+type Env = NodeJS.ProcessEnv
+const supported = (runtime: string) => runtime === 'claude' || runtime === 'codex'
+const runDir = (cfg: LifecycleConfig, env: Env) => cfg.supervisorRunDir ?? hostRunDir(env)
+const active = (r?: Continuity) => !!r && !['delivered', 'cancelled'].includes(r.phase)
+const trace = (cfg: LifecycleConfig, env: Env, r: Continuity, action = r.phase as string, newHosting?: string | null) =>
+  appendLifecycleEvent(cfg.eventLogDir, { ev: 'session-continuity', source: 'self-fresh', identity: r.identity,
+    transition: r.id, old: r.old, action, original: r.original?.id, new: newHosting ?? undefined, delivery: r.deliveryId,
+    old_age_ms: r.oldAgeMs, since_previous_ms: r.sincePreviousMs }, { env })
+
+// Use a cross-process gate: Telegram/web use the CLI's in-process send, not MCP.
+// The scope includes the acceptance/ledger write, not just the PTY paste.
+const locked = <T>(cfg: LifecycleConfig, identity: string, fn: () => Promise<T>) =>
+  withWakeLock(cfg, identity + '.ingress', fn)
+
+export function makeContinuityGate(cfg: LifecycleConfig, env: Env): NonNullable<RouteDeps['continuityGate']> {
+  return async (identity, work, route) => {
+    const addr = parseSessionName(identity)
+    if (!addr || !supported(addr.runtime) || isLaunchdManaged(addr.personality, env)) return route()
+    try {
+      return await locked(cfg, identity, async () => {
+        const r = readContinuity(cfg, identity)
+        if (r?.phase === 'closing') {
+          // A daemon may have died between the write and retirement RPC. Never
+          // submit anything to a host being closed; finish or cancel its intent.
+          await withWakeLock(cfg, identity, () => finishClosing(cfg, env, r))
+        }
+        const state = readContinuity(cfg, identity)
+        if (state?.phase === 'ready') {
+          // The continuation, not a simultaneous send, owns the first turn.
+          await dispatch(cfg, env, state)
+        }
+        const after = readContinuity(cfg, identity)
+        if (after?.phase === 'closing' || after?.phase === 'ready' || after?.phase === 'blocked') return err('session transition not ready; message NOT delivered')
+        if (!work && after?.phase === 'parked') return err('peer parked for next work input; maintenance NOT delivered')
+        return route()
+      })
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ELOCKED') return err('endpoint busy settling a delivery; message NOT delivered')
+      throw e
+    }
+  }
+}
+
+function current(cfg: LifecycleConfig, env: Env, identity: string): string | null {
+  const dir = runDir(cfg, env)
+  return sessionAlive(dir, identity) ? hostSessionToken(identity, env, dir) : null
+}
+
+async function waitForExit(cfg: LifecycleConfig, env: Env, r: Continuity): Promise<void> {
+  for (let i = 0; i < 100 && current(cfg, env, r.identity) === r.old; i++) await Bun.sleep(50)
+}
+
+function retireAllowed(cfg: LifecycleConfig, env: Env, r: Pick<Continuity, 'identity' | 'cwd'>): boolean {
+  const addr = parseSessionName(r.identity)!
+  const peer = findPeer(readPeersIndex({ env }), addr.personality)
+  return !!peer && peer.cwd === r.cwd && peer.runtimes.includes(addr.runtime) && peer.intelligence === 'artificial' &&
+    !isLaunchdManaged(addr.personality, env) && !isStopped(cfg, r.identity) && !hasNewEager(cfg, r.identity) &&
+    !isEphemeralPeer(peer.cwd) && !readLimitPark(cfg, r.identity)
+}
+
+function transcriptCursor(r: Pick<Continuity, 'identity' | 'cwd'>, env: Env): string {
+  const runtime = parseSessionName(r.identity)!.runtime
+  return JSON.stringify(compactDoneBaseline(runtime, r.cwd, { env }).files)
+}
+
+function retiredHosting(cfg: LifecycleConfig, env: Env, r: Continuity): boolean {
+  try {
+    const receipt = JSON.parse(readFileSync(continuityRetirementPath(runDir(cfg, env), r.identity), 'utf8'))
+    return receipt.transition === r.id && receipt.hosting === r.old
+  } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false; throw e }
+}
+
+/** Before asking the supervisor to close, seal the decision against the exact
+ * generation and input sequence. Recovery may reapply only that same decision.
+ * If direct terminal input arrived in the meantime, the old hosting wins. */
+async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Promise<void> {
+  const observed = current(cfg, env, r.identity)
+  if (observed && (observed !== r.old || !retireAllowed(cfg, env, r))) {
+    saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled')
+    return
+  }
+  if (observed) {
+    const lease = await fenceHost(runDir(cfg, env), r.identity, true)
+    try {
+      if (lease.ready.ok && (lease.ready.hosting !== r.old || lease.ready.inputSeq !== r.inputSeq)) {
+        saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled-new-input')
+        return
+      }
+      if (lease.ready.ok && r.transcriptCursor !== undefined && r.transcriptCursor !== transcriptCursor(r, env)) {
+        saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled-old-turn-advanced')
+        return
+      }
+      if (lease.ready.ok && retireAllowed(cfg, env, r)) await lease.retire(r.id)
+    } finally { lease.close() }
+    await waitForExit(cfg, env, r)
+    if (current(cfg, env, r.identity)) return
+  }
+  if (!retiredHosting(cfg, env, r)) {
+    saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled-no-retirement-receipt')
+    return
+  }
+  // The retired input is historical, not a new task. Failover and inflight
+  // reconciliation also consult the durable claim across a daemon restart.
+  if (r.original) {
+    for (const task of listFailoverTasks(cfg)) {
+      if (task.identity !== r.identity || task.sessionToken !== r.old || task.rendered !== r.original.rendered || task.state !== 'watching') continue
+      saveFailoverTask(cfg, { ...task, state: 'released', reviewReason: 'session-continuity' })
+    }
+    settleFailoverInflight(cfg.stateDir, r.original)
+  }
+  for (const absorbed of r.absorbedMaintenance ?? []) settleFailoverInflight(cfg.stateDir, { identity: r.identity, ...absorbed })
+  const next = { ...r, phase: r.message === undefined ? 'parked' as const : 'ready' as const }
+  saveContinuity(cfg, next)
+  trace(cfg, env, next)
+}
+
+export async function beginContinuity(
+  cfg: LifecycleConfig, env: Env, input: FreshRequest, locallyPending: (identity: string) => boolean,
+  persist = saveContinuity,
+): Promise<Result<string>> {
+  const addr = parseSessionName(input.identity)
+  if (!addr || !supported(addr.runtime) || !/^host:\d+ .+$/.test(input.hosting)) return err('requires a current supervised Claude or Codex session')
+  if (input.message !== undefined && (!input.message.trim() || input.message.length > MAX_MESSAGE_LEN || /[\x00-\x08\x0b-\x1f\x7f]/.test(input.message))) {
+    return err('continuation must be nonempty plain text within the message limit')
+  }
+  const identity = input.identity
+  return locked(cfg, identity, () => withWakeLock(cfg, identity, async () => {
+    const peer = findPeer(readPeersIndex({ env }), addr.personality)
+    const old = current(cfg, env, identity)
+    if (!peer || old !== input.hosting || !hostSessionReady(identity, env, runDir(cfg, env)) ||
+        !retireAllowed(cfg, env, { identity, cwd: peer.cwd })) return err('stale or ineligible session; nothing retired')
+    const previous = readContinuity(cfg, identity)
+    if (active(previous)) return err('another transition is already in custody')
+    const lease = await fenceHost(runDir(cfg, env), identity, true)
+    try {
+      if (!lease.ready.ok || lease.ready.hosting !== old || lease.ready.inputSeq === undefined || !retireAllowed(cfg, env, { identity, cwd: peer.cwd })) {
+        return err(lease.ready.error ?? 'cannot fence current hosting; nothing retired')
+      }
+      if (locallyPending(identity)) return err('input or approval is pending; nothing retired')
+      if (previous?.message !== undefined && previous.newHosting === old && !deliveryCompleted({
+        ...addr, cwd: peer.cwd, ts: previous.submittedAt ?? previous.createdAt, rendered: firstMessage(cfg, previous),
+      }, env)) return err('the previous continuation has not finished; nothing retired')
+      const dir = runDir(cfg, env)
+      const probe = (e: InflightEntry) => {
+        if (e.runtime === 'claude') return lease.ready.nativeFile && e.nativeWindowStartMs !== undefined
+          ? { ...e, file: lease.ready.nativeFile, afterMs: e.nativeWindowStartMs } : undefined
+        const id = e.nativeDeliveryId ?? e.pendingDeliveryId
+        const receipt = id && readAcceptance(dir, id)
+        // A recurring compact envelope can look identical in different native
+        // turns. The Codex receipt carries a unique marker and hosting token.
+        return receipt && receipt.identity === identity && receipt.token.trim() === old.slice(5) &&
+          receipt.status === 'delivered' && !receipt.resolution
+          ? { ...e, rendered: receipt.message, evidenceEnv: { ...env, CODEX_HOME: receipt.home } } : undefined
+      }
+      const unfinished = unfinishedInflight(cfg.stateDir, identity, { sessionToken: old, completed: e => {
+        const exact = probe(e)
+        return !!exact && deliveryCompleted(exact, 'evidenceEnv' in exact ? exact.evidenceEnv : env)
+      } })
+      const receipts = listAcceptance(dir).filter(r => r.identity === identity &&
+        r.token.trim().replace(/^host:/, '') === old.slice(5) && ['prepared', 'sending', 'pending', 'unresolved'].includes(r.status))
+      if (receipts.length > 0) return err('native input acceptance is unresolved; nothing retired')
+      const work = unfinished.filter(e => e.caller.runtime !== 'core')
+      if (work.length > 1 || (input.message === undefined && work.length)) return err('other work is unfinished; nothing retired')
+      for (const e of unfinished) {
+        const acceptance = inflightAcceptanceId(e)
+        const exact = probe(e)
+        if ((acceptance && readAcceptance(dir, acceptance)?.status !== 'delivered') || !exact ||
+            !deliveryProcessed(exact, 'evidenceEnv' in exact ? exact.evidenceEnv : env)) {
+          return err('unfinished input is not attributable to a started turn; nothing retired')
+        }
+      }
+      const original = work[0]
+      if (listFailoverTasks(cfg).some(t => t.identity === identity && (t.state !== 'watching' ||
+          (t.sessionToken === old && !deliveryCompleted(t, env) && t.rendered !== original?.rendered)))) {
+        return err('unfinished provider-failover work; nothing retired')
+      }
+      const r: Continuity = { id: randomUUID(), identity, cwd: peer.cwd, old, inputSeq: lease.ready.inputSeq,
+        createdAt: Date.now(), phase: 'closing', message: input.message, original,
+        absorbedMaintenance: unfinished.filter(e => e.caller.runtime === 'core').map(({ sessionToken, rendered }) => ({ sessionToken, rendered })) }
+      const started = hostStartedMs(identity, env, dir)
+      if (started !== null) r.oldAgeMs = Math.max(0, r.createdAt - started)
+      if (previous) r.sincePreviousMs = Math.max(0, r.createdAt - previous.createdAt)
+      r.transcriptCursor = transcriptCursor(r, env)
+      if (original && input.message !== undefined) saveContinuityOriginal(cfg, r)
+      persist(cfg, r) // Any failure here leaves the lease uncommitted.
+      trace(cfg, env, r)
+      // The reply may disappear when the caller's PTY tree ends. The durable
+      // record, rather than the shell exit code, is the transition receipt.
+      const retired = await lease.retire(r.id)
+      if (!retired.ok && retired.error === 'cannot persist supervisor retirement receipt') {
+        saveContinuity(cfg, { ...r, phase: 'cancelled' })
+        trace(cfg, env, r, 'cancelled-retirement-save-failed')
+        return err(retired.error)
+      }
+      if (!retired.ok) trace(cfg, env, r, 'retire-unconfirmed')
+      return ok(r.id)
+    } finally { lease.close() }
+  }))
+}
+
+function firstMessage(cfg: LifecycleConfig, r: Continuity): string {
+  const origin = r.original
+  return `${r.message}\n\n[continuation ${r.id}]` + (origin && origin.caller.runtime !== 'core'
+    ? `\nRead ${JSON.stringify(continuityOriginalPath(cfg, r))} for the original input and attachment paths. It is context; execute only the continuation above. Reply to ${origin.caller.personality} via send_to_peer with runtime=${JSON.stringify(origin.caller.runtime)}${origin.topic ? ` and topic=${JSON.stringify(origin.topic)}` : ''}. Give the substantive reply directly.`
+    : '')
+}
+
+function recordAcceptedContinuation(cfg: LifecycleConfig, r: Continuity): void {
+  if (!r.original || r.original.caller.runtime === 'core' || !r.newHosting ||
+      readInflight(cfg.stateDir, r.identity).some(e => e.id === r.id)) return
+  const { caller, personality, runtime, cwd, sentAt, message, topic, attachments } = r.original
+  recordInflight(cfg.stateDir, { id: r.id, identity: r.identity, sessionToken: r.newHosting,
+    ts: r.submittedAt ?? r.createdAt, sentAt, caller, personality, runtime, cwd, message, topic, attachments,
+    nativeDeliveryId: r.deliveryId, nativeWindowStartMs: r.submittedAt, rendered: firstMessage(cfg, r), neverReplay: true })
+}
+
+async function dispatch(cfg: LifecycleConfig, env: Env, r: Continuity): Promise<void> {
+  const addr = parseSessionName(r.identity)!
+  if (!retireAllowed(cfg, env, r)) return
+  const task = firstMessage(cfg, r)
+  const result = await wakeOrSpawn({ ...addr, task, topic: r.original?.topic, continuityId: r.id,
+    confirmFirstInput: () => deliveryLanded({ ...addr, cwd: r.cwd, ts: r.submittedAt!, rendered: task }, env),
+    beforeFirstInput: () => {
+      r = { ...r, phase: 'sending', submittedAt: Date.now(), newHosting: current(cfg, env, r.identity) ?? undefined }
+      saveContinuity(cfg, r)
+      trace(cfg, env, r, 'sending', current(cfg, env, r.identity))
+    } }, { cfg, env })
+  if (r.phase !== 'sending') {
+    if (result.status === 'FAILED' && !result.stopped) {
+      saveContinuity(cfg, { ...r, phase: 'blocked' })
+      trace(cfg, env, r, 'boot-failed-before-submit')
+    }
+    return
+  }
+  const next: Continuity = { ...r, deliveryId: result.deliveryId,
+    phase: result.status === 'READY' && result.taskDelivered && !result.acceptance ? 'delivered' : 'uncertain' }
+  if (next.phase === 'delivered') recordAcceptedContinuation(cfg, next)
+  saveContinuity(cfg, next)
+  trace(cfg, env, next, next.phase, current(cfg, env, r.identity))
+}
+
+export async function processContinuities(cfg: LifecycleConfig, env: Env, only?: string): Promise<void> {
+  await Promise.all((only ? [only] : continuityIdentities(cfg)).map(async identity => {
+    try {
+      if (!parseSessionName(identity) || !active(readContinuity(cfg, identity))) return
+      await locked({ ...cfg, wakeLockRetries: 0 }, identity, async () => {
+        const r = readContinuity(cfg, identity)
+        if (!r) return
+        if (r.phase === 'closing') await withWakeLock(cfg, identity, () => finishClosing(cfg, env, r))
+        const next = readContinuity(cfg, identity)
+        if (!next) return
+        if (next.phase === 'ready') await dispatch(cfg, env, next)
+        if (next.phase === 'sending' || next.phase === 'uncertain') {
+          const addr = parseSessionName(identity)!
+          const dir = runDir(cfg, env)
+          const receipt = next.deliveryId ? readAcceptance(dir, next.deliveryId)
+            : addr.runtime === 'codex' ? listAcceptance(dir).find(r => r.identity === identity &&
+              r.message.startsWith(firstMessage(cfg, next) + '\n[iapeer deliveryId=')) : undefined
+          // The unique marker is appended to the actual input, not a generic
+          // transcript mtime. No evidence is a reason to hold, never to replay.
+          const found = receipt?.status === 'delivered' || deliveryLanded({
+            ...addr, cwd: next.cwd, ts: next.submittedAt ?? next.createdAt, rendered: firstMessage(cfg, next),
+          }, env)
+          const phase = found ? 'delivered' : 'uncertain'
+          if (next.phase !== phase) {
+            const settled: Continuity = { ...next, phase, deliveryId: receipt?.id ?? next.deliveryId }
+            if (phase === 'delivered') recordAcceptedContinuation(cfg, settled)
+            saveContinuity(cfg, settled)
+            trace(cfg, env, settled, phase, current(cfg, env, identity))
+          }
+        }
+      })
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ELOCKED') appendLifecycleEvent(cfg.eventLogDir, {
+        ev: 'session-continuity-error', identity, error: (e as Error).name,
+      }, { env })
+    }
+  }))
+}
+
+export function continuityHandler(cfg: LifecycleConfig, env: Env, locallyPending: (identity: string) => boolean) {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const send = (status: number, value: unknown) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
+    if (req.method !== 'POST') { send(405, { error: 'POST required' }); return }
+    try {
+      let bytes = 0
+      const chunks: Buffer[] = []
+      for await (const chunk of req as AsyncIterable<Buffer>) {
+        bytes += chunk.length
+        if (bytes > MAX_MESSAGE_LEN * 6 + 512) { send(413, { error: 'request too large' }); return }
+        chunks.push(chunk)
+      }
+      const p = JSON.parse(Buffer.concat(chunks).toString())
+      if (!p || typeof p.identity !== 'string' || typeof p.hosting !== 'string' ||
+          (p.message !== undefined && typeof p.message !== 'string')) { send(400, { error: 'invalid transition request' }); return }
+      const r = await beginContinuity(cfg, env, p, locallyPending)
+      send(r.ok ? 202 : 409, r.ok ? { transition: r.value } : { error: r.error.message })
+      if (r.ok) setImmediate(() => void processContinuities(cfg, env, p.identity).catch(e => {
+        appendLifecycleEvent(cfg.eventLogDir, { ev: 'session-continuity-error', identity: p.identity, error: (e as Error).name }, { env })
+      }))
+    } catch (e) { if (!res.headersSent) send(503, { error: `transition not confirmed: ${(e as Error).message}` }) }
+  }
+}
+
+export function requestContinuity(socketPath: string, bearer: string | undefined, input: FreshRequest): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath, path: SELF_FRESH_PATH, method: 'POST',
+      headers: { 'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) } }, res => {
+      let text = ''
+      res.setEncoding('utf8').on('data', chunk => { text += chunk }).on('error', reject).on('end', () => {
+        try {
+          const r = JSON.parse(text)
+          if (res.statusCode === 202 && typeof r.transition === 'string') resolve(r.transition)
+          else reject(new Error(r.error ?? 'daemon did not accept the transition'))
+        } catch { reject(new Error('daemon did not confirm transition; check lifecycle.log before retrying')) }
+      })
+    })
+    req.on('error', reject)
+    req.setTimeout(30_000, () => req.destroy(new Error('daemon did not confirm transition; check lifecycle.log before retrying')))
+    req.end(JSON.stringify(input))
+  })
+}

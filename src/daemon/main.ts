@@ -74,6 +74,7 @@ import {
 import { iapeerBinPath } from '../install/index.ts'
 import { appendDeliveryEvent } from './deliverylog.ts'
 import { buildFleetHandler } from './fleet.ts'
+import { ApprovalBroker } from './approvals.ts'
 import { NoticeBoard } from './notices.ts'
 import { startMuteWatch } from './mutewatch.ts'
 import { processLimitResumes } from './limitresume.ts'
@@ -95,6 +96,8 @@ import { hostRunDir, hostSessionAlive, hostSessionToken } from '../launch/ptyHos
 import { recordFailoverTask, recordProviderFailure, sessionQuarantined } from '../lifecycle/failover.ts'
 import { processFailovers } from './failover.ts'
 import { makeInboundRuntimeSelector } from './quotaRecovery.ts'
+import { continuityHandler, makeContinuityGate, processContinuities } from './continuity.ts'
+import { transferringInput } from '../lifecycle/continuityStore.ts'
 
 /** Default TCP loopback port for the always-on router. Real http MCP clients
  *  (claude/codex `--transport http <url>`) bind to a fixed URL, so production needs
@@ -152,7 +155,8 @@ const DAEMON_MAIN_PATH = fileURLToPath(import.meta.url)
 export function makeWakeFn(cfg: LifecycleConfig, env: NodeJS.ProcessEnv): WakeFn {
   return (req: WakeRequest): Promise<WakeOutcome> =>
     wakeOrSpawn(
-      { personality: req.personality, runtime: req.runtime, topic: req.topic, task: req.task, ...(req.continueWork ? { continueWork: true } : {}), ...(req.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) },
+      { personality: req.personality, runtime: req.runtime, topic: req.topic, task: req.task, workInput: req.workInput,
+        ...(req.continueWork ? { continueWork: true } : {}), ...(req.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) },
       { cfg, env },
     )
 }
@@ -393,6 +397,7 @@ export async function processInflight(
     const selfEnded = readSelfEnded(cfg.stateDir, identity)
     const current = hostSessionAlive(identity, env) ? hostSessionToken(identity, env) : null
     const n = sweepInflight(cfg.stateDir, identity, {
+      transferring: e => transferringInput(cfg, e),
       acceptance: id => { const r = readAcceptance(acceptanceRunDir, id); return r?.resolution ? 'rejected' : r?.status },
       sessionToken: () => current,
       selfEndedToken: selfEnded,
@@ -564,6 +569,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
   const armEphemeralOnDelivered = makeArmEphemeralOnDelivered(cfg)
   const ephemeral = makeEphemeralRouteDeps(cfg, env)
   const composerQueue = makeComposerQueueRouteDeps(cfg, env)
+  const continuityGate = makeContinuityGate(cfg, env)
   const noteInflight = makeNoteInflight(cfg)
   const stopCapabilityReloads = startCapabilityReloads(cfg, env)
   // Notice board (docs/19) — ONE instance shared by the mute-watch (raises) and the
@@ -578,6 +584,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
     if (stamped) appendLifecycleEvent(cfg.eventLogDir, { ev: 'ready-backfill', count: stamped.length }, { env })
   } catch { /* best-effort */ }
   const board = new NoticeBoard({ logDir: cfg.eventLogDir, env })
+  const broker = new ApprovalBroker({ logDir: cfg.eventLogDir, env })
   // Boot-modal watch (fail-fast on an unrecognized boot dialog): tails lifecycle.log ev=boot-modal from
   // EVERY wake path (daemon, CLI send, notifier) → board notice + IAP to the host's operator peer
   // (alerts.json).
@@ -586,6 +593,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
     env,
     board,
     routeDeps: {
+      continuityGate,
       env,
       wake: makeWakeFn(cfg, env),
       ephemeral,
@@ -702,6 +710,9 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
     },
   })
   const handle = await startDaemon({
+    continuityGate,
+    selfFresh: continuityHandler(cfg, env, identity => !!composerQueue.hasPending?.(identity) ||
+      broker.list().some(item => `${item.runtime}-${item.personality}` === identity)),
     wake: makeWakeFn(cfg, env),
     // M2 arm-on-outbound (see makeArmEphemeralOnDelivered): ephemeral caller's ok
     // send ⇒ armed for the supervise quiet-reap. No-op for every other caller.
@@ -730,7 +741,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
     // (the same listPeers truth as `iapeer list`), SSE events (tail of the durable
     // logs), commands over the existing verb functions. Same listeners, same bearer
     // gate; advertised in router.json as fleet:1. Contract: docs/15-fleet-api.md.
-    fleet: buildFleetHandler({ env, board, activity }),
+    fleet: buildFleetHandler({ env, board, activity, broker }),
     supervise: {
       intervalMs: opts.superviseIntervalMs ?? DEFAULT_SUPERVISE_INTERVAL_MS,
       // idle-reap / zombie-sweep, THEN the eager fresh re-launch for any peer whose
@@ -748,10 +759,11 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
         superviseTickRunning = true
         try {
         expireAccountLimits(cfg, env)
-        await processFailovers(cfg, env, { env, wake: makeWakeFn(cfg, env), noteInflight, noteLiveTopic, ephemeral,
+        await processContinuities(cfg, env)
+        await processFailovers(cfg, env, { env, continuityGate, wake: makeWakeFn(cfg, env), noteInflight, noteLiveTopic, ephemeral,
           noteDelivered: identity => setLastDelivered(cfg, identity) }, board)
         await processAcceptance({ runDir: cfg.supervisorRunDir ?? join(cfg.stateDir, '..', 'supervisor'), logDir: cfg.eventLogDir, env, board,
-          routeDeps: { env, wake: makeWakeFn(cfg, env), noteInflight } })
+          routeDeps: { env, continuityGate, wake: makeWakeFn(cfg, env), noteInflight } })
         const outcomes = superviseTick(cfg, { env })
         await processEagerRelaunches(cfg, outcomes, { env })
         // Orphaned-eager fallback: a .new-eager whose session died WITHOUT a .session
@@ -766,6 +778,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
         // OC07 — acknowledged-but-unanswered inbound of a dead session: redeliver or tell the sender.
         await processInflight(cfg, env, {
           env,
+          continuityGate,
           wake: makeWakeFn(cfg, env),
           ephemeral,
           noteLiveTopic,
@@ -776,6 +789,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
         // Limit-resume (docs/19 §9): a peer stopped by a model limit continues after the reset.
         await processLimitResumes(cfg, env, {
           env,
+          continuityGate,
           wake: makeWakeFn(cfg, env),
           ephemeral,
           noteLiveTopic,

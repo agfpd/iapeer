@@ -454,6 +454,10 @@ export interface PreparedLaunch {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface LaunchConfig extends LaunchAdapterConfig {
+  /** Write-ahead checkpoint, before the first native submit. Throw to prevent it. */
+  beforeFirstInput?: () => void
+  /** Stronger first-input receipt for a write-ahead submission. */
+  confirmFirstInput?: () => boolean
   pluginTrustConfigPath?: string
   sockDir: string
   bootDeadlineSecs: number

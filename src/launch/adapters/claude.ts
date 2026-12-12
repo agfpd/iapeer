@@ -579,10 +579,11 @@ export const claudeAdapter: RuntimeAdapter = {
    * advance past baseline (model produced its first turn); idle accounting reads
    * the same proxy. slug = transcriptSlug(cwd) (the claude non-alnum encoding).
    */
-  newestActivityMtime(cwd: string): number | null {
+  newestActivityMtime(cwd: string, context?: { env?: NodeJS.ProcessEnv }): number | null {
+    const dir = join(context?.env?.CLAUDE_CONFIG_DIR || join(context?.env?.HOME || homedir(), '.claude'), 'projects', transcriptSlug(cwd))
     let entries: string[]
     try {
-      entries = readdirSync(transcriptDir(cwd))
+      entries = readdirSync(dir)
     } catch {
       return null
     }
@@ -590,7 +591,7 @@ export const claudeAdapter: RuntimeAdapter = {
     for (const name of entries) {
       if (!name.endsWith('.jsonl')) continue
       try {
-        const mt = statSync(join(transcriptDir(cwd), name)).mtimeMs
+        const mt = statSync(join(dir, name)).mtimeMs
         if (mt > newest) newest = mt
       } catch {
         /* race — entry vanished between readdir and stat */

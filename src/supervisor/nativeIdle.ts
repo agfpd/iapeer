@@ -9,6 +9,16 @@ import { readFirstLine } from '../launch/adapters/transcriptTail.ts'
 import type { ReloadReply } from './reload.ts'
 const canonical = (p: string): string => { try { return realpathSync(p) } catch { return p } }
 
+export function claudeNativeSession(childPid: number, cwd: string, env: NodeJS.ProcessEnv) {
+  try {
+    const base = env.CLAUDE_CONFIG_DIR || join(env.HOME!, '.claude')
+    const native = JSON.parse(readFileSync(join(base, 'sessions', `${childPid}.json`), 'utf8'))
+    if (native.pid !== childPid || typeof native.cwd !== 'string' || canonical(native.cwd) !== canonical(cwd) ||
+        typeof native.sessionId !== 'string' || !/^[a-zA-Z0-9-]+$/.test(native.sessionId)) return
+    return { native, file: join(base, 'projects', transcriptSlug(cwd), `${native.sessionId}.jsonl`) }
+  } catch { return undefined }
+}
+
 export function strictClaudeIdle(text: string): { idle: boolean; at: number; userAt: number } {
   let at = 0, idle = false, userAt = 0
   for (const line of text.split('\n')) {
@@ -49,11 +59,11 @@ export function nativeIdle(args: { runtime: string; childPid: number; cwd: strin
   const pending = (error: string): ReloadReply => ({ ok: false, pending: true, error })
   try {
     if (runtime === 'claude') {
-      const base = env.CLAUDE_CONFIG_DIR || join(env.HOME!, '.claude')
-      const s = JSON.parse(readFileSync(join(base, 'sessions', `${childPid}.json`), 'utf8'))
-      if (s.pid !== childPid || typeof s.cwd !== 'string' || canonical(s.cwd) !== canonical(cwd) || typeof s.sessionId !== 'string') return pending('native session identity is unknown')
+      const session = claudeNativeSession(childPid, cwd, env)
+      if (!session) return pending('native session identity is unknown')
+      const { native: s, file } = session
       if (s.status !== 'idle' || !(s.statusUpdatedAt >= lastInputAt)) return pending('native Claude session is busy or has unrecorded input')
-      const slice = readSessionSlices(join(base, 'projects', transcriptSlug(cwd), `${s.sessionId}.jsonl`), 1024 * 1024)
+      const slice = readSessionSlices(file, 1024 * 1024)
       const turn = strictClaudeIdle(slice?.tail ?? '')
       if (!turn.idle || turn.at < lastInputAt || turn.userAt < lastInputAt) return pending('waiting for an explicit terminal Claude turn and consumed input')
       return { ok: true, resumeRef: s.sessionId }
