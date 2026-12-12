@@ -16,6 +16,8 @@ export interface Continuity {
   sincePreviousMs?: number
   phase: 'closing' | 'parked' | 'ready' | 'blocked' | 'sending' | 'delivered' | 'uncertain' | 'cancelled'
   message?: string
+  /** Absent on the first review candidate, whose native receipt used a suffix. */
+  format?: 'v1'
   original?: InflightEntry
   absorbedMaintenance?: Pick<InflightEntry, 'sessionToken' | 'rendered'>[]
   submittedAt?: number

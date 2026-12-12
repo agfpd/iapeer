@@ -4,6 +4,7 @@ import { listAcceptance, readAcceptance, writeAcceptance, acceptancePath, readRe
 import { codexReceiptBaseline } from '../launch/codexDelivery.ts'
 import { pidStartToken } from '../supervisor/paths.ts'
 import { decodeEnvelope } from '../codec/index.ts'
+import { isContinuationInput } from '../codec/continuation.ts'
 import { systemCaller } from '../identity/index.ts'
 import { routeSend, type RouteDeps } from '../transport/index.ts'
 import { readAlertTarget } from './bootalert.ts'
@@ -15,6 +16,12 @@ import { claudeNotLanded } from './notLanded.ts'
 export const ACCEPTANCE_ALERT_AFTER_MS = 120_000
 const DEAD_DRAIN_MS = 5000
 const FINAL_KEEP_MS = 7 * 24 * 60 * 60_000
+function iapOrigin(message: string) {
+  if (isContinuationInput(message)) return undefined
+  const at = message.indexOf('<iap ')
+  if (at < 0) return undefined
+  try { return decodeEnvelope(message.slice(at)) } catch { return undefined }
+}
 function alive(pid: number, token: string | null): boolean {
   try { process.kill(pid, 0) } catch { return false }
   return token === null || (pidStartToken(pid) ?? token) === token
@@ -62,8 +69,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
     if (r.resolution) {
       // Closure releases the caller's downstream custody too, but never the operator channel.
       // This checkpoint is separate from both the immutable decision and mutable native notices.
-      let from
-      try { from = decodeEnvelope(r.message.slice(r.message.indexOf('<iap '))) } catch { /* no caller */ }
+      const from = iapOrigin(r.message)
       if (!from || from.fromRuntime === 'core') continue
       const notice = readResolutionNotice(opts.runDir, r.id)
       if (notice?.status === 'sent') continue
@@ -129,8 +135,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
         eventAtMs: r.updatedAt,
         errorType: `${r.status}:${r.id}`, summary: `${r.status} delivery ${r.id} to ${r.identity}`, content: acceptanceEvent(r) })
     }
-    let from
-    try { from = decodeEnvelope(r.message.slice(r.message.indexOf('<iap '))) } catch { /* manual non-IAP input: board/operator only */ }
+    const from = iapOrigin(r.message)
     const notify = async (slot: 'callerNotice' | 'operatorNotice', target: { peer: string; runtime?: string }) => {
       if (readAcceptance(opts.runDir, r.id)?.resolution) return
       if (r[slot] === 'sent') return

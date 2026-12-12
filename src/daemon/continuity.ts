@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { request, type IncomingMessage, type ServerResponse } from 'node:http'
 import { MAX_MESSAGE_LEN } from '../core/constants.ts'
+import { continuationHeader } from '../codec/continuation.ts'
 import { err, ok, type Result } from '../core/errors.ts'
 import { parseSessionName } from '../core/socket.ts'
 import { hostRunDir, hostSessionReady, hostSessionToken, hostStartedMs } from '../launch/ptyHost.ts'
@@ -196,7 +197,7 @@ export async function beginContinuity(
         return err('unfinished provider-failover work; nothing retired')
       }
       const r: Continuity = { id: randomUUID(), identity, cwd: peer.cwd, old, inputSeq: lease.ready.inputSeq,
-        createdAt: Date.now(), phase: 'closing', message: input.message, original,
+        createdAt: Date.now(), phase: 'closing', message: input.message, format: 'v1', original,
         absorbedMaintenance: unfinished.filter(e => e.caller.runtime === 'core').map(({ sessionToken, rendered }) => ({ sessionToken, rendered })) }
       const started = hostStartedMs(identity, env, dir)
       if (started !== null) r.oldAgeMs = Math.max(0, r.createdAt - started)
@@ -221,7 +222,10 @@ export async function beginContinuity(
 
 function firstMessage(cfg: LifecycleConfig, r: Continuity): string {
   const origin = r.original
-  return `${r.message}\n\n[continuation ${r.id}]` + (origin && origin.caller.runtime !== 'core'
+  const body = r.format === 'v1'
+    ? continuationHeader(r.id) + r.message
+    : `${r.message}\n\n[continuation ${r.id}]`
+  return body + (origin && origin.caller.runtime !== 'core'
     ? `\nRead ${JSON.stringify(continuityOriginalPath(cfg, r))} for the original input and attachment paths. It is context; execute only the continuation above. Reply to ${origin.caller.personality} via send_to_peer with runtime=${JSON.stringify(origin.caller.runtime)}${origin.topic ? ` and topic=${JSON.stringify(origin.topic)}` : ''}. Give the substantive reply directly.`
     : '')
 }
