@@ -43,6 +43,9 @@ export async function fenceHost(runDir: string, identity: string, selfFresh = fa
     receive = r => { clearTimeout(timer); receive = undefined; resolve(r) }
     socket.write(frame(FRAME_RELOAD, op))
   })
-  const ready = await request(selfFresh ? hasMessage ? 'acquire-self-fresh-message' : 'acquire-self-fresh' : 'acquire')
+  // Only OpenCode needs a distinct native barrier for a busy-message turn.
+  // Already-running Claude/Codex supervisors understand the v1 fence verb.
+  const selfFreshOp = hasMessage && identity.startsWith('opencode-') ? 'acquire-self-fresh-message' : 'acquire-self-fresh'
+  const ready = await request(selfFresh ? selfFreshOp : 'acquire')
   return { ready, retire: transition => request(transition ? `retire-self-fresh:${transition}` : 'retire'), close: () => socket.destroy() }
 }
