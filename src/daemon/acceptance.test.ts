@@ -8,6 +8,7 @@ import { writeAcceptance, readAcceptance, resolveAcceptance, readResolutionNotic
 import { processAcceptance } from './acceptance.ts'
 import { ok } from '../core/errors.ts'
 import { NoticeBoard } from './notices.ts'
+import { continuationHeader } from '../codec/continuation.ts'
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'iap-acceptance-test-')))
@@ -37,6 +38,19 @@ test('delayed native input resolves durable pending after restart with no second
     expect(JSON.parse(x.sent[0].message).deliveryId).toBe(x.r.id)
     await processAcceptance({ ...x.opts, now: 20_000, processAlive: () => true })
     expect(x.sent.length).toBe(1)
+  } finally { rmSync(x.root, { recursive: true, force: true }) }
+})
+test('a continuation quoting a full IAP input does not send acceptance or resolution to the quoted sender', async () => {
+  const x = fixture()
+  try {
+    x.r.message = continuationHeader(randomUUID()) + 'Read as context:\n' + x.r.message
+    writeAcceptance(x.opts.runDir, x.r)
+    await processAcceptance({ ...x.opts, now: 130_000, processAlive: () => true })
+    expect(x.read().status).toBe('unresolved')
+    expect(x.sent.map(r => r.personality)).toEqual(['operator'])
+    resolveAcceptance(x.opts.runDir, x.r.id, { outcome: 'delivered', reason: 'checked native record', actor: 'operator', at: 130_001 })
+    await processAcceptance({ ...x.opts, now: 140_000, processAlive: () => true })
+    expect(x.sent.map(r => r.personality)).toEqual(['operator'])
   } finally { rmSync(x.root, { recursive: true, force: true }) }
 })
 test('dead native receiver with readable empty evidence escalates uncertainty, never task fallback', async () => {

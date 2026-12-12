@@ -46,7 +46,7 @@ function payloadHeader(message: string): string {
 
 /** A reason string when non-delivery is POSITIVELY proven, otherwise null. */
 export async function claudeNotLanded(r: AcceptanceRecord, runDir: string, deps: NotLandedDeps = defaultNotLandedDeps): Promise<string | null> {
-  if (!r.identity.startsWith('claude-')) return null
+  if (!r.identity.startsWith('claude-') || isContinuationInput(r.message)) return null
   const token = deps.hostToken(runDir, r.identity)
   if (!token || `host:${token}` !== r.token) return null // hosting changed: its composer is not ours to read
   const hostPid = Number(token.split(/\s/)[0])
@@ -68,3 +68,4 @@ export async function claudeNotLanded(r: AcceptanceRecord, runDir: string, deps:
   }
   return null
 }
+import { isContinuationInput } from '../codec/continuation.ts'

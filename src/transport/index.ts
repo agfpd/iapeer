@@ -35,6 +35,7 @@ import {
   type ProcessAddress,
 } from '../core/socket.ts'
 import { buildEnvelope, formatSentAt, renderEnvelopeForAgent } from '../codec/index.ts'
+import { isContinuationInput } from '../codec/continuation.ts'
 import { endpointPrivateDir, resolveGlobalRoot } from '../storage/index.ts'
 import { findPeer, readPeersIndex, type PeerRecord } from '../registry/index.ts'
 import type { ResolvedCaller } from '../identity/index.ts'
@@ -809,6 +810,7 @@ function jsonStringValuesContainAll(value: unknown, needles: readonly string[]):
  */
 export function confirmNeedles(envelope: string): string[] {
   const n = confirmText(envelope)
+  if (isContinuationInput(envelope)) return [n]
   const OPEN = '<attachments>'
   const CLOSE = '</attachments>'
   const open = n.indexOf(OPEN)
