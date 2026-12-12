@@ -37,6 +37,12 @@ function entry(over: Partial<InflightEntry> = {}): InflightEntry {
 }
 
 describe('inflight ledger (OC07)', () => {
+  test('an accepted continuation whose hosting dies is never an orphan replay, even on Claude', () => {
+    recordInflight(state, entry({ id: 'continued', neverReplay: true }))
+    expect(sweepInflight(state, 'claude-bob', { sessionToken: () => null, processed: () => false })).toBe(1)
+    expect(takeInterrupted(state, 'claude-bob').map(e => e.id)).toEqual(['continued'])
+    expect(takeOrphans(state, 'claude-bob')).toEqual([])
+  })
   test('Codex durable pending is never orphan-replayed, even after session death or 120s', () => {
     const e = entry({ runtime: 'codex', identity: 'codex-bob', pendingDeliveryId: 'delivery', ts: 0 })
     recordInflight(state, e)

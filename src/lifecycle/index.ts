@@ -13,6 +13,7 @@
 // sweepZombies skip it. Only daemon-owned (no-plist) peers are managed here.
 
 import { limitHoldActive, readLimitPark, listLimitParks } from './limitpark.ts'
+import { readContinuity, saveContinuity } from './continuityStore.ts'
 import { noteHostingGeneration, noteWorkOrigin } from './workOrigin.ts'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
@@ -997,6 +998,10 @@ export function composeFirstMessage(cwd: string, task: string, fresh: boolean, s
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface WakeArgs {
+  workInput?: boolean
+  continuityId?: string
+  beforeFirstInput?: () => void
+  confirmFirstInput?: () => boolean
   /** Autonomous core events must not execute the peer's operator-facing launch-seed. */
   suppressInitialPrompt?: boolean
   personality: string
@@ -1147,6 +1152,13 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       logWake({ identity, runtime, mode: 'refused', cause: 'launchd-managed-mid-wake' })
       return { status: 'FAILED', woke: false, runtime, reason: `"${args.personality}" became launchd-managed mid-wake; the daemon does not wake it` }
     }
+    const transition = readContinuity(cfg, identity)
+    const reserved = transition?.phase === 'parked' && (args.workInput || args.restart)
+    const continuing = transition?.phase === 'ready' && args.continuityId === transition.id
+    if (transition?.phase === 'closing' || (transition?.phase === 'parked' && !reserved) ||
+        (transition?.phase === 'ready' && !continuing) || (transition?.phase === 'blocked' && !args.restart)) {
+      return { status: 'FAILED', woke: false, runtime, reason: 'session reserved for explicit continuity' }
+    }
     if (args.reload) {
       const runDir = cfg.supervisorRunDir ?? hostRunDir(env)
       if (!hostDaemonAlive(runDir, identity)) return { status: 'READY', woke: false, runtime }
@@ -1172,6 +1184,9 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       if (isStopped(cfg, identity) || isLaunchdManaged(args.personality, env)) return { status: 'FAILED', woke: false, runtime, pending: true, reason: 'stop/launchd ownership changed; no reload launch' }
     }
     if (args.restart) {
+      if (transition && ['blocked', 'uncertain', 'sending'].includes(transition.phase)) {
+        saveContinuity(cfg, { ...transition, phase: 'cancelled' })
+      }
       // /new is a replacement, not a wake of an existing host. SIGTERM is asynchronous: without
       // awaiting teardown the fast path below can reuse the dying hosting and report a false READY.
       // Serialize teardown AND bring-up with other wakes; a timeout fails loud, never reuses it.
@@ -1238,7 +1253,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       cfg,
       identity,
       cwd,
-      args.restart ? false : reloadResumeRef ? true : args.resume,
+      args.restart || reserved || continuing ? false : reloadResumeRef ? true : args.resume,
       c => {
         const r = reloadResumeRef ? { ok: true, ref: reloadResumeRef } : adapter.resolveResume(c, { personality: args.personality, env })
         return r.ok && sessionQuarantined(cfg, identity, r.ref)
@@ -1249,6 +1264,15 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       args.continueWork,
     )
     const applyConsumed = (): void => {
+      if (reserved && transition) {
+        try {
+          saveContinuity(cfg, { ...transition, phase: 'delivered' })
+          clearIdleReaped(cfg, identity)
+          clearFreshNext(cfg, identity)
+          appendLifecycleEvent(cfg.eventLogDir, { ev: 'session-continuity', source: 'self-fresh', identity,
+            transition: transition.id, old: transition.old, new: hostSessionToken(identity, env) ?? undefined, action: 'park-consumed' }, { env })
+        } catch { /* a successful first input must not be reported as rejected */ }
+      }
       for (const f of consumeOnUp.splice(0)) {
         try {
           f()
@@ -1264,7 +1288,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       identity,
       runtime,
       mode: mode.failReason ? 'fail' : mode.resume ? 'resume' : 'fresh',
-      cause: mode.cause,
+      cause: reserved || continuing ? 'session-continuity' : mode.cause,
       ref: mode.resumeRef,
       reason: mode.failReason,
     })
@@ -1327,6 +1351,8 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       // status/signal the daemon's post-factum reaped-gone could never recover.
       exitLogDir: cfg.eventLogDir,
       pluginTrustConfigPath: join(cfg.stateDir, 'codex-plugin-trust.json'),
+      beforeFirstInput: args.beforeFirstInput,
+      confirmFirstInput: args.confirmFirstInput,
       env,
     }
     // C2 — initial_prompt (launch-seed): on a FRESH wake, seed the first turn with
@@ -1334,7 +1360,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
     // opening directive, then the IAP message (with its from-* to reply to). NOT on
     // resume (a resumed session already holds its context). Best-effort read: a
     // profile read hiccup must never block the wake (the seed is optional).
-    const firstMessage = composeFirstMessage(cwd, args.task, fresh, args.suppressInitialPrompt)
+    const firstMessage = continuing ? args.task : composeFirstMessage(cwd, args.task, fresh, args.suppressInitialPrompt || (reserved && !args.restart))
     // A damaged reload request must not block an ordinary wake: the launch reads the current surfaces
     // anyway; the request simply stays pending and visible in `capability list` / lifecycle.log.
     let capabilitySnapshot: ReturnType<typeof pendingReloads> = []
@@ -1569,7 +1595,8 @@ function superviseOnePeer(s: SessionState, ctx: SuperviseCtx): SuperviseOutcome 
     if (!claimDeadSession(cfg, s.identity)) {
       return { identity: s.identity, action: 'reaped-gone', reason: 'concurrently reaped by another supervise pass' }
     }
-    recordDeath(cfg, s.identity, nowMs)
+    const continuity = readContinuity(cfg, s.identity)
+    if (!continuity || !['closing', 'parked', 'ready'].includes(continuity.phase)) recordDeath(cfg, s.identity, nowMs)
     rmSync(`${sessionStatePath(cfg, s.identity)}.reaping`, { force: true }) // claim token consumed
     // The .ephemeral-armed mark belongs to THIS (now dead) session — it armed on its
     // outbound reply. Clear it with the session, so a successor session can never be
@@ -1613,6 +1640,7 @@ function superviseOnePeer(s: SessionState, ctx: SuperviseCtx): SuperviseOutcome 
     trace({ identity: s.identity, action: 'reaped-idle', reason: 'alive-but-stopped', outcome: 'operator-halt-enforced' })
     return { identity: s.identity, action: 'reaped-idle', reason: 'live session carried .stopped — operator halt enforced (stop-vs-wake race)' }
   }
+  if (readContinuity(cfg, s.identity)?.phase === 'closing') return { identity: s.identity, action: 'alive', reason: 'continuity retirement in progress' }
   // NEVER-READY (incident 18.10): a process that never reached its runtime's ready surface well past
   // the boot + ready-gate deadlines is not a session — a codex hung before main lived 35 min under a
   // healthy supervisor. Launch now tears such a host down itself; this is the backstop for a bring-up

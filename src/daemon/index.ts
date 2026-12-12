@@ -49,6 +49,7 @@ import { routeSend, type ComposerQueueRouteDeps, type EphemeralRouteDeps, type R
 import { appendDeliveryEvent } from './deliverylog.ts'
 
 export const CALLER_HEADER = 'x-iapeer-identity'
+export const SELF_FRESH_PATH = '/local/v1/self-fresh'
 // В53 — the LIVE daemon's version must be observable (the update verb's
 // "already-latest" gate compares it against the installed binary to detect an
 // interrupted update: binary swapped, daemon never restarted). Baked at build time.
@@ -204,6 +205,7 @@ function errResult(text: string): ToolResult {
 /** Injected seams for callTool — all OPTIONAL, all wired by the composition point
  *  (daemon/main.ts); library/test callers omit them and stay hermetic. */
 export interface CallToolDeps {
+  continuityGate?: RouteDeps['continuityGate']
   selectAgentRuntime?: RouteDeps['selectAgentRuntime']
   /** Б7 — injected env for the request-path registry read + routeSend (daemon:286 isolation). Default
    *  process.env; the production daemon threads its startDaemon env here. */
@@ -253,6 +255,7 @@ export async function callTool(
     }
     const t0 = Date.now()
     const sent = await routeSend(caller, input, {
+      continuityGate: deps.continuityGate,
       env: deps.env,
       wake: deps.wake,
       ephemeral: deps.ephemeral,
@@ -404,6 +407,8 @@ export type FleetRequestHandler = (
 ) => Promise<void>
 
 export interface StartDaemonOptions extends StorageOptions {
+  continuityGate?: RouteDeps['continuityGate']
+  selfFresh?: (req: IncomingMessage, res: ServerResponse) => Promise<void>
   selectAgentRuntime?: RouteDeps['selectAgentRuntime']
   /**
    * Unix-socket path (H8 base: 0600, same-uid local callers — CLI / pane /
@@ -513,6 +518,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
   // the fleet-API handler (its send command routes through the SAME callTool path,
   // so a fleet-originated send gets the identical delivery.log line + hooks).
   const callDeps: CallToolDeps = {
+    continuityGate: opts.continuityGate,
     env: opts.env, // Б7 — thread the daemon's storage env into the request path (registry read + routeSend)
     wake: opts.wake,
     deliveryLogDir: opts.deliveryLogDir,
@@ -529,7 +535,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
   // ONE HTTP request handler, shared by EVERY listener (socket + TCP): the bearer
   // gate first, then the fleet-API branch (when wired), then stateless MCP —
   // a fresh Server + transport per request, fully isolated.
-  const handle = (req: IncomingMessage, res: ServerResponse): void => {
+  const handle = (req: IncomingMessage, res: ServerResponse, unix = false): void => {
     // RFC 7230 §5.3.2 request-target hygiene (FIRST — before ANY path routing). A
     // request that traversed an HTTP proxy carries the ABSOLUTE-FORM target
     // ("GET http://127.0.0.1:8765/fleet/v1/snapshot"), and Node puts that whole string
@@ -547,6 +553,14 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
     if (bearer && req.headers.authorization !== `Bearer ${bearer}`) {
       res.writeHead(401, { 'content-type': 'application/json', 'www-authenticate': 'Bearer' })
       res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'unauthorized' } }))
+      return
+    }
+    if (req.url === SELF_FRESH_PATH) {
+      if (unix && opts.selfFresh) void opts.selfFresh(req, res).catch(() => {
+        if (!res.headersSent) res.writeHead(500)
+        res.end()
+      })
+      else { res.writeHead(404); res.end() }
       return
     }
     // Fleet-API branch (Ф0 iapeer-tray): /fleet/* is the operator-client surface.
@@ -622,7 +636,7 @@ export async function startDaemon(opts: StartDaemonOptions = {}): Promise<Daemon
       }
       unlinkSync(socketPath)
     }
-    const s = createHttpServer(handle)
+    const s = createHttpServer((req, res) => handle(req, res, true))
     await new Promise<void>((resolve, reject) => {
       s.once('error', reject)
       s.listen(socketPath, () => {

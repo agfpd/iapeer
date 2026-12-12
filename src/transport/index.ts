@@ -603,7 +603,7 @@ function canonicalPath(p: string): string {
 
 function claudeTranscriptDirForCwd(cwd: string, env?: NodeJS.ProcessEnv): string {
   const slug = canonicalPath(cwd).replace(/[^a-zA-Z0-9]/g, '-')
-  return join(envHome(env), '.claude', 'projects', slug)
+  return join(env?.CLAUDE_CONFIG_DIR || join(envHome(env), '.claude'), 'projects', slug)
 }
 
 // codexSessionCwd (bounded first-line read + path-memoized) is shared from launch/adapters/transcriptTail.ts —
@@ -654,7 +654,7 @@ function compactCandidateFiles(runtime: string, cwd: string, env?: NodeJS.Proces
       if (entry.isFile() && entry.name.endsWith('.jsonl')) out.push(join(dir, entry.name))
     }
   } else if (runtime === 'codex') {
-    const root = join(envHome(env), '.codex', 'sessions')
+    const root = join(env?.CODEX_HOME || join(envHome(env), '.codex'), 'sessions')
     function visit(dir: string): void {
       let entries
       try {
@@ -890,6 +890,8 @@ export function transcriptCarriesEnvelope(
 export interface ProcessedProbe {
   /** Restrict a provenance probe to the transcript that actually reported the limit. */
   file?: string
+  /** Old occurrences of the same compact envelope are not this submission. */
+  afterMs?: number
   runtime: string
   personality: string
   cwd: string
@@ -898,6 +900,13 @@ export interface ProcessedProbe {
 }
 
 const PROCESSED_TAIL_BYTES = 16 * 1024 * 1024
+
+function probeTail(text: string, afterMs?: number): string {
+  if (afterMs === undefined) return text
+  return text.split('\n').filter(line => {
+    try { return Date.parse(JSON.parse(line).timestamp) >= afterMs } catch { return false }
+  }).join('\n')
+}
 
 /** Claude's JSONL append order is not causal order: native 2.1.302 can flush a fast
  * assistant before its user and intermediate attachments. UUID ancestry is authoritative.
@@ -1001,7 +1010,7 @@ export function deliveryProcessed(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
       continue
     }
     if (st.mtimeMs < probe.ts - 5000) continue
-    const tail = readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES))
+    const tail = probeTail(readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES)), probe.afterMs)
     if (probe.runtime === 'claude') {
       const semantic = claudeDeliveryState(tail, needles)
       if (semantic) { if (semantic.processed) return true; continue }
@@ -1079,7 +1088,7 @@ export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
       continue
     }
     if (st.mtimeMs < probe.ts - 5000) continue
-    const rawTail = readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES))
+    const rawTail = probeTail(readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES)), probe.afterMs)
     // Limit provenance asks whether work had finished BEFORE the refusal, not whether the refusal
     // itself closed the runtime turn. Unknown timestamps cannot prove earlier completion.
     const tail = beforeMs === undefined ? rawTail : rawTail.split('\n').filter(line => {
@@ -1153,6 +1162,8 @@ export function deliveryLanded(probe: ProcessedProbe, env: NodeJS.ProcessEnv = p
 
 /** One confirmed delivery to an AGENT endpoint, as transport reports it to the inflight ledger. */
 export interface InflightNote {
+  nativeDeliveryId?: string
+  nativeWindowStartMs?: number
   fifoOrderNs?: string
   failoverEligible?: true
   failoverVisited?: string[]
@@ -1484,6 +1495,8 @@ export interface WakeRequest {
   continueWork?: boolean
   /** Core event wakes carry their own task; a launch-seed is not permission to contact the owner. */
   suppressInitialPrompt?: boolean
+  /** Routed work, as opposed to a maintenance/administrative wake. */
+  workInput?: boolean
 }
 export interface WakeOutcome {
   status: 'READY' | 'FAILED'
@@ -1562,6 +1575,7 @@ export interface ComposerQueueTryEnqueueArgs {
 }
 
 export interface ComposerQueueRouteDeps {
+  hasPending?: (identity: string) => boolean
   /** Return null when the live delivery should proceed synchronously; return a
    *  RouteResult when the envelope was accepted by the composer queue. */
   tryEnqueue: (args: ComposerQueueTryEnqueueArgs) => Promise<Result<RouteResult> | null>
@@ -1573,6 +1587,8 @@ export interface ComposerQueueRouteDeps {
 type AgentRuntimeSelection = { runtime?: string; eligible: boolean; guard?: () => boolean }
 
 export interface RouteDeps {
+  /** Cross-process custody gate for a normal agent endpoint. */
+  continuityGate?: (identity: string, work: boolean, route: () => Promise<Result<RouteResult>>) => Promise<Result<RouteResult>>
   /** cfg-bound provider selector. Does not treat timeouts as provider failures. */
   selectAgentRuntime?: (peer: PeerRecord, runtime: string | undefined, caller: ResolvedCaller) => Result<AgentRuntimeSelection> | Promise<Result<AgentRuntimeSelection>>
   /** Internal transfer preserves automatic routing provenance without exposing a tool flag. */
@@ -1653,7 +1669,7 @@ function noteTopic(deps: RouteDeps, identity: string, topic: string | undefined)
   }
 }
 
-type InflightInfo = { failoverEligible?: true; failoverVisited?: string[]; failoverTaskId?: string; pendingDeliveryId?: string; coreNotice?: boolean; acceptedAtMs?: number; sentAt: string; caller: ResolvedCaller; message: string; topic?: string; attachments?: string[]; envelope: string; unconfirmed?: boolean; explicitRuntime?: true }
+type InflightInfo = { failoverEligible?: true; failoverVisited?: string[]; failoverTaskId?: string; pendingDeliveryId?: string; nativeDeliveryId?: string; nativeWindowStartMs?: number; coreNotice?: boolean; acceptedAtMs?: number; sentAt: string; caller: ResolvedCaller; message: string; topic?: string; attachments?: string[]; envelope: string; unconfirmed?: boolean; explicitRuntime?: true }
 
 /** Best-effort inflight record (OC07) — only for agent (tui) endpoints. */
 function noteInflight(
@@ -1672,6 +1688,8 @@ function noteInflight(
       ...(info.failoverEligible ? { failoverVisited: [...new Set([...(info.failoverVisited ?? []), target.runtime])] } : {}),
       acceptedAtMs: info.acceptedAtMs,
       pendingDeliveryId: info.pendingDeliveryId,
+      nativeDeliveryId: info.nativeDeliveryId,
+      nativeWindowStartMs: info.nativeWindowStartMs,
       sentAt: info.sentAt,
       identity: target.address,
       personality: target.personality,
@@ -1870,6 +1888,7 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
         continue
       }
       let delivered: Result<WarmReceipt>
+      const nativeWindowStartMs = Date.now()
       try {
         delivered = await deliver(job.target, job.envelope, job.peer.cwd)
       } catch (e) {
@@ -1888,7 +1907,8 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
           /* best-effort */
         }
         if (job.inflight) noteInflight({ noteInflight: opts.noteInflight }, job.target, job.peer.cwd,
-          { ...job.inflight, pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, opts.env ?? process.env)
+          { ...job.inflight, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId,
+            pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, opts.env ?? process.env)
         try {
           opts.onDelivered?.(job.caller)
         } catch {
@@ -1899,6 +1919,7 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
   }
 
   return {
+    hasPending: identity => !!queues.get(identity)?.length || draining.has(identity),
     tryEnqueue: async args => {
       if (closed) return err('composer delivery queue is closing; message NOT queued')
       if (!(await shouldQueue(args))) return null
@@ -2186,139 +2207,146 @@ async function routeSendInner(
       ...(caller.runtime === 'core' ? { suppressInitialPrompt: true } : {}), ...(deps.coreNotice ? { coreNotice: true } : {}) })
   }
 
-  const target = resolvePeerDeliveryTarget(personality, runtime, peer, env)
-  if (target.ok) {
-    if (target.value.address === caller.address) return err('cannot send to self')
-    // Telegram sender policy — RESOLVED channel (defence in depth: the resolved
-    // target must still obey the domain guard even though selection is exact).
-    const liveGuard = telegramSenderGuard(caller, target.value.runtime, personality)
-    if (!liveGuard.ok) return liveGuard
-    if (validateSelection && !validateSelection()) return staleSelection()
-    const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: target.value, envelope, topic, sentAt, inflight: inflightInfo, validateSelection })
-    if (queued) return queued
-    if (validateSelection && !validateSelection()) return staleSelection()
-    // peer.cwd enables the Ф-B transcript-mtime liveness probe (busy-session case).
-    // deliverWarm is HOST-AWARE (spawn-flip Ф0b-2): a supervisor-hosted target delivers over its
-    // socket, any other target keeps the tmux path. Flag-off → byte-identical to deliverViaTmux.
-    // Unknown ≠ failed: a confirm window that runs out on a LIVE session is reported unconfirmed and the
-    // inflight ledger owns the retry — only when that ledger is wired (deps.noteInflight), else strict.
-    let unconfirmed = false
-    const delivered = await deliverWarm(
-      target.value,
-      envelope,
-      peer.cwd,
-      deps.noteInflight ? { allowUnconfirmed: true, onUnconfirmed: () => (unconfirmed = true) } : {},
-      env,
-    )
-    if (!delivered.ok) return delivered
-    noteTopic(deps, target.value.address, topic)
-    noteDelivered(deps, target.value.address) // В7 — floor the idle proxy so this delivery isn't reaped away
-    noteInflight(deps, target.value, peer.cwd, { ...inflightInfo, unconfirmed,
-      pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
-    return ok({
-      ok: true,
-      delivered_to: { personality: target.value.personality, runtime: target.value.runtime },
-      woke: false,
-      ts: sentAt,
-      ...(unconfirmed ? { unconfirmed: true as const } : {}),
-      ...acceptanceResult(delivered.value),
-    })
-  }
+  const workInput = caller.runtime !== 'core' && !deps.coreNotice && !deps.wakeContinueWork
+  const route = () => deliverRouted(peer)
+  return deps.continuityGate ? deps.continuityGate(buildProcessAddress(runtime ?? peer.runtime, personality), workInput, route) : route()
 
-  // MISS — peer offline.
-  if (validateSelection && !validateSelection()) return staleSelection()
-  if (!deps.wake) return target // Ф1: explicit offline, no wake
-  // LAUNCHD-REVIVE RETRY: a launchd-managed target the daemon can't wake (H4) but launchd
-  // KeepAlive WILL revive — a MISS here is almost always a transient RESTART WINDOW (router
-  // restart on connect / `iapeer update`, or a crash-revive), not a real outage. Wake would
-  // just refuse (launchd-managed) and the delivery would fail in ~16ms — losing an in-flight
-  // message (observed: natalya→arthur ok=false ms=16 during a connect router restart; a
-  // message to a HUMAN, the silent-loss-adjacent class). Bridge it: re-resolve for a bounded
-  // window and deliver the instant it revives. Each poll RE-RESOLVES the live target
-  // (verify-before-act) → the ok reflects a CONFIRMED delivery (no false-OK); a genuinely
-  // down peer still fails LOUD after the window (retryable, never silent).
-  if (deps.isLaunchdManaged?.(personality)) {
-    const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
-    const reviveDeadline = monotonicMs() + launchdReviveGraceMs()
-    while (monotonicMs() < reviveDeadline) {
-      await sleep(LAUNCHD_REVIVE_POLL_MS)
-      const revived = resolvePeerDeliveryTarget(personality, runtime, peer, env)
-      if (!revived.ok) continue // not back yet — keep polling until the deadline
-      if (revived.value.address === caller.address) return err('cannot send to self')
-      const reviveGuard = telegramSenderGuard(caller, revived.value.runtime, personality)
-      if (!reviveGuard.ok) return reviveGuard
-      const delivered = await deliverWarm(revived.value, envelope, peer.cwd, {}, env)
-      if (delivered.ok) {
-        noteTopic(deps, revived.value.address, topic)
-        noteInflight(deps, revived.value, peer.cwd, { ...inflightInfo,
-          pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
-        return ok({
-          ok: true,
-          delivered_to: { personality: revived.value.personality, runtime: revived.value.runtime },
-          woke: false,
-          ts: sentAt,
-          ...acceptanceResult(delivered.value),
-        })
-      }
-      // resolved but the deliver didn't land (session still settling) → keep polling
+  async function deliverRouted(peer: PeerRecord): Promise<Result<RouteResult>> {
+    const nativeWindowStartMs = Date.now()
+    const target = resolvePeerDeliveryTarget(personality, runtime, peer, env)
+    if (target.ok) {
+      if (target.value.address === caller.address) return err('cannot send to self')
+      // Telegram sender policy — RESOLVED channel (defence in depth: the resolved
+      // target must still obey the domain guard even though selection is exact).
+      const liveGuard = telegramSenderGuard(caller, target.value.runtime, personality)
+      if (!liveGuard.ok) return liveGuard
+      if (validateSelection && !validateSelection()) return staleSelection()
+      const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: target.value, envelope, topic, sentAt, inflight: inflightInfo, validateSelection })
+      if (queued) return queued
+      if (validateSelection && !validateSelection()) return staleSelection()
+      // peer.cwd enables the Ф-B transcript-mtime liveness probe (busy-session case).
+      // deliverWarm is HOST-AWARE (spawn-flip Ф0b-2): a supervisor-hosted target delivers over its
+      // socket, any other target keeps the tmux path. Flag-off → byte-identical to deliverViaTmux.
+      // Unknown ≠ failed: a confirm window that runs out on a LIVE session is reported unconfirmed and the
+      // inflight ledger owns the retry — only when that ledger is wired (deps.noteInflight), else strict.
+      let unconfirmed = false
+      const delivered = await deliverWarm(
+        target.value,
+        envelope,
+        peer.cwd,
+        deps.noteInflight ? { allowUnconfirmed: true, onUnconfirmed: () => (unconfirmed = true) } : {},
+        env,
+      )
+      if (!delivered.ok) return delivered
+      noteTopic(deps, target.value.address, topic)
+      noteDelivered(deps, target.value.address) // В7 — floor the idle proxy so this delivery isn't reaped away
+      noteInflight(deps, target.value, peer.cwd, { ...inflightInfo, unconfirmed, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId,
+        pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
+      return ok({
+        ok: true,
+        delivered_to: { personality: target.value.personality, runtime: target.value.runtime },
+        woke: false,
+        ts: sentAt,
+        ...(unconfirmed ? { unconfirmed: true as const } : {}),
+        ...acceptanceResult(delivered.value),
+      })
     }
-    return err(
-      `peer "${personality}" (launchd-managed) offline and did not revive within ${launchdReviveGraceMs()}ms ` +
-        `(restart window outlasted the grace?) — message NOT delivered; retry`,
-    )
-  }
-  const woke = await deps.wake({ personality, runtime, topic, task: envelope, ...(deps.wakeContinueWork ? { continueWork: true } : {}),
-    ...(caller.runtime === 'core' ? { suppressInitialPrompt: true } : {}) })
-  if (woke.status === 'FAILED') {
-    // C1 — a durably STOPPED peer is a deliberate halt, not a transient miss:
-    // surface the explicit "stopped" reason (no "offline and wake failed" wrapping).
-    if (woke.stopped) return err(woke.reason ?? `peer "${personality}" is stopped and not accepting messages`)
-    return err(`peer "${personality}" offline and wake failed: ${woke.reason ?? 'unknown'}`)
-  }
-  // verify-before-act: re-resolve the now-live target before declaring success.
-  const live = resolvePeerDeliveryTarget(personality, woke.runtime, peer, env)
-  if (!live.ok) {
-    return err(`woke "${personality}" but the session is not live (verify-before-act): ${live.error.message}`)
-  }
-  if (live.value.address === caller.address) return err('cannot send to self')
-  // Telegram sender policy — post-wake RESOLVED channel (airtight: a wake should
-  // never bring up a telegram session — they are launchd-held — but the policy is
-  // enforced on every delivery point, not on an assumption about the wake).
-  const postWakeGuard = telegramSenderGuard(caller, live.value.runtime, personality)
-  if (!postWakeGuard.ok) return postWakeGuard
-  // taskDelivered:false — the wake took the idempotent live-session fast path (a
-  // CONCURRENT sender's boot won the wake.lock and delivered only ITS envelope as
-  // the boot first-message). OUR envelope was not delivered by anything yet —
-  // deliver it NOW via the live path (submit-confirm + liveness guards apply).
-  // Without this, the second concurrent sender's message is silently lost behind
-  // a false ok:true — the class the contract forbids. A delivery failure here is
-  // surfaced loudly (false-FAIL over false-OK).
-  if (woke.taskDelivered === false) {
+
+    // MISS — peer offline.
     if (validateSelection && !validateSelection()) return staleSelection()
-    const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: live.value, envelope, topic, sentAt, inflight: inflightInfo, validateSelection })
-    if (queued) return queued
-    if (validateSelection && !validateSelection()) return staleSelection()
-    const delivered = await deliverWarm(live.value, envelope, peer.cwd, {}, env)
-    if (!delivered.ok) return delivered
-    noteTopic(deps, live.value.address, topic)
-    noteInflight(deps, live.value, peer.cwd, { ...inflightInfo,
-      pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
+    if (!deps.wake) return target // Ф1: explicit offline, no wake
+    // LAUNCHD-REVIVE RETRY: a launchd-managed target the daemon can't wake (H4) but launchd
+    // KeepAlive WILL revive — a MISS here is almost always a transient RESTART WINDOW (router
+    // restart on connect / `iapeer update`, or a crash-revive), not a real outage. Wake would
+    // just refuse (launchd-managed) and the delivery would fail in ~16ms — losing an in-flight
+    // message (observed: natalya→arthur ok=false ms=16 during a connect router restart; a
+    // message to a HUMAN, the silent-loss-adjacent class). Bridge it: re-resolve for a bounded
+    // window and deliver the instant it revives. Each poll RE-RESOLVES the live target
+    // (verify-before-act) → the ok reflects a CONFIRMED delivery (no false-OK); a genuinely
+    // down peer still fails LOUD after the window (retryable, never silent).
+    if (deps.isLaunchdManaged?.(personality)) {
+      const sleep = deps.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
+      const reviveDeadline = monotonicMs() + launchdReviveGraceMs()
+      while (monotonicMs() < reviveDeadline) {
+        await sleep(LAUNCHD_REVIVE_POLL_MS)
+        const revived = resolvePeerDeliveryTarget(personality, runtime, peer, env)
+        if (!revived.ok) continue // not back yet — keep polling until the deadline
+        if (revived.value.address === caller.address) return err('cannot send to self')
+        const reviveGuard = telegramSenderGuard(caller, revived.value.runtime, personality)
+        if (!reviveGuard.ok) return reviveGuard
+        const delivered = await deliverWarm(revived.value, envelope, peer.cwd, {}, env)
+        if (delivered.ok) {
+          noteTopic(deps, revived.value.address, topic)
+          noteInflight(deps, revived.value, peer.cwd, { ...inflightInfo, nativeDeliveryId: delivered.value?.deliveryId,
+            pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
+          return ok({
+            ok: true,
+            delivered_to: { personality: revived.value.personality, runtime: revived.value.runtime },
+            woke: false,
+            ts: sentAt,
+            ...acceptanceResult(delivered.value),
+          })
+        }
+        // resolved but the deliver didn't land (session still settling) → keep polling
+      }
+      return err(
+        `peer "${personality}" (launchd-managed) offline and did not revive within ${launchdReviveGraceMs()}ms ` +
+          `(restart window outlasted the grace?) — message NOT delivered; retry`,
+      )
+    }
+    const woke = await deps.wake({ personality, runtime, topic, task: envelope, workInput, ...(deps.wakeContinueWork ? { continueWork: true } : {}),
+      ...(caller.runtime === 'core' ? { suppressInitialPrompt: true } : {}) })
+    if (woke.status === 'FAILED') {
+      // C1 — a durably STOPPED peer is a deliberate halt, not a transient miss:
+      // surface the explicit "stopped" reason (no "offline and wake failed" wrapping).
+      if (woke.stopped) return err(woke.reason ?? `peer "${personality}" is stopped and not accepting messages`)
+      return err(`peer "${personality}" offline and wake failed: ${woke.reason ?? 'unknown'}`)
+    }
+    // verify-before-act: re-resolve the now-live target before declaring success.
+    const live = resolvePeerDeliveryTarget(personality, woke.runtime, peer, env)
+    if (!live.ok) {
+      return err(`woke "${personality}" but the session is not live (verify-before-act): ${live.error.message}`)
+    }
+    if (live.value.address === caller.address) return err('cannot send to self')
+    // Telegram sender policy — post-wake RESOLVED channel (airtight: a wake should
+    // never bring up a telegram session — they are launchd-held — but the policy is
+    // enforced on every delivery point, not on an assumption about the wake).
+    const postWakeGuard = telegramSenderGuard(caller, live.value.runtime, personality)
+    if (!postWakeGuard.ok) return postWakeGuard
+    // taskDelivered:false — the wake took the idempotent live-session fast path (a
+    // CONCURRENT sender's boot won the wake.lock and delivered only ITS envelope as
+    // the boot first-message). OUR envelope was not delivered by anything yet —
+    // deliver it NOW via the live path (submit-confirm + liveness guards apply).
+    // Without this, the second concurrent sender's message is silently lost behind
+    // a false ok:true — the class the contract forbids. A delivery failure here is
+    // surfaced loudly (false-FAIL over false-OK).
+    if (woke.taskDelivered === false) {
+      if (validateSelection && !validateSelection()) return staleSelection()
+      const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: live.value, envelope, topic, sentAt, inflight: inflightInfo, validateSelection })
+      if (queued) return queued
+      if (validateSelection && !validateSelection()) return staleSelection()
+      const delivered = await deliverWarm(live.value, envelope, peer.cwd, {}, env)
+      if (!delivered.ok) return delivered
+      noteTopic(deps, live.value.address, topic)
+      noteInflight(deps, live.value, peer.cwd, { ...inflightInfo, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId,
+        pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
+      return ok({
+        ok: true,
+        delivered_to: { personality: live.value.personality, runtime: live.value.runtime },
+        woke: false, // honest: this sender's envelope went the LIVE path, not a boot
+        ts: sentAt,
+        ...acceptanceResult(delivered.value),
+      })
+    }
+    // The envelope was delivered as the boot first-message during wake.
+    noteInflight(deps, live.value, peer.cwd, { ...inflightInfo, nativeWindowStartMs, nativeDeliveryId: woke.deliveryId,
+      pendingDeliveryId: woke.acceptance === 'pending' ? woke.deliveryId : undefined }, env)
     return ok({
       ok: true,
       delivered_to: { personality: live.value.personality, runtime: live.value.runtime },
-      woke: false, // honest: this sender's envelope went the LIVE path, not a boot
+      woke: true,
       ts: sentAt,
-      ...acceptanceResult(delivered.value),
+      ...acceptanceResult(woke),
     })
   }
-  // The envelope was delivered as the boot first-message during wake.
-  noteInflight(deps, live.value, peer.cwd, { ...inflightInfo,
-    pendingDeliveryId: woke.acceptance === 'pending' ? woke.deliveryId : undefined }, env)
-  return ok({
-    ok: true,
-    delivered_to: { personality: live.value.personality, runtime: live.value.runtime },
-    woke: true,
-    ts: sentAt,
-    ...acceptanceResult(woke),
-  })
 }

@@ -12,7 +12,7 @@
 // @xterm/headless bundles under `bun build --compile` (pure JS; the Bun-native pty has no native addon).
 import { Terminal } from '@xterm/headless'
 import { SerializeAddon } from '@xterm/addon-serialize'
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   BackpressureWriter,
@@ -30,9 +30,10 @@ import {
 } from './protocol.ts'
 import { formatEventLine } from '../storage/rotatelog.ts'
 import { attachedPath, geometryPath, inputProtocolPath, pidPath, pidStartToken, servePath, sockPath, writeGeometry, writePidFile } from './paths.ts'
-import { nativeIdle } from './nativeIdle.ts'
+import { claudeNativeSession, nativeIdle } from './nativeIdle.ts'
 import { opencodeControl } from '../opencode/control.ts'
-import type { ReloadReply } from './reload.ts'
+import { continuityRetirementPath, type ReloadReply } from './reload.ts'
+import { writeFileAtomic } from '../storage/index.ts'
 import { newStabilityGate, nagSignature, nextBootAction, nextNagAction, signatureStable, type BootPredicates, type NagPredicate } from './boot.ts'
 import { modelToPlainText } from './render.ts'
 import { codexAdapter } from '../launch/adapters/codex.ts'
@@ -188,6 +189,9 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   // real TERM and strip TMUX/TMUX_PANE so a served child never believes it is inside tmux. The identity
   // ABI (PEER_IDENTITY, IAPEER_BEARER, …) rides in opts.env underneath, untouched.
   const env = { ...(opts.env ?? process.env), TERM: 'xterm-256color' } as Record<string, string>
+  const birth = pidStartToken(process.pid)
+  if (birth) env.IAPEER_HOST_TOKEN = `host:${process.pid} ${birth}`
+  else delete env.IAPEER_HOST_TOKEN
   delete env.TMUX
   delete env.TMUX_PANE
 
@@ -267,7 +271,8 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   let writeChain: Promise<void> = Promise.resolve()
   let writeSeq = 0
   let lastInputAt = 0
-  type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean }
+  let inputSeq = 0
+  type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean; selfFresh?: boolean }
   let fence: Fence | undefined
   let fenceSeq = 0
   const structuralDir = env.IAPEER_OPENCODE_DIR
@@ -581,10 +586,23 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     if (fence && !fence.committed && fence.until < Date.now()) releaseFence()
     if (type === FRAME_RELOAD) {
       const reply = (r: ReloadReply) => s.write(frame(FRAME_RELOAD, JSON.stringify(r)))
-      if (payload.toString() === 'acquire') {
+      const op = payload.toString()
+      if (op === 'acquire' || op === 'acquire-self-fresh') {
         if (fence || clients.size !== 1) { reply({ ok: false, pending: true, error: 'input/attach is active; waiting for an unattached turn boundary' }); return }
         const lease: Fence = { owner: s as object, token: `${process.pid}:${++fenceSeq}`, until: Date.now() + 4000 }
         fence = lease
+        if (op === 'acquire-self-fresh') {
+          if (runtime !== 'codex' && runtime !== 'claude') {
+            releaseFence()
+            reply({ ok: false, error: 'self-fresh fence is not supported by this runtime' })
+            return
+          }
+          lease.selfFresh = true
+          lease.ready = { ok: true, inputSeq, hosting: `host:${readFileSync(pid, 'utf8').trim()}`,
+            nativeFile: runtime === 'claude' ? claudeNativeSession(child.pid, opts.cwd ?? runDir, env)?.file : undefined }
+          reply(lease.ready)
+          return
+        }
         const evaluate = async (): Promise<ReloadReply> => {
           if (runtime === 'opencode' && structuralDir) {
             const r = await opencodeControl(join(structuralDir, 'control.sock'), { op: 'prepareReload', token: lease.token, notBefore: lastInputAt }, 1000)
@@ -598,13 +616,24 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
           reply(r)
           if (!r.ok) releaseFence()
         }).catch(e => { reply({ ok: false, error: String(e) }); releaseFence() })
-      } else if (payload.toString() === 'retire') {
+      } else if (op === 'retire' || op.startsWith('retire-self-fresh:')) {
         if (fence?.owner !== s || !fence.ready?.ok || fence.until < Date.now()) { reply({ ok: false, error: 'reload fence expired' }); return }
+        if (fence.selfFresh) {
+          const transition = /^retire-self-fresh:([0-9a-f-]{36})$/.exec(op)?.[1]
+          if (!transition) { reply({ ok: false, error: 'continuity retirement requires a transition ID' }); return }
+          try {
+            writeFileAtomic(continuityRetirementPath(runDir, session), JSON.stringify({ transition, hosting: fence.ready.hosting }) + '\n')
+          } catch {
+            reply({ ok: false, error: 'cannot persist supervisor retirement receipt' })
+            return
+          }
+        } else if (op !== 'retire') { reply({ ok: false, error: 'wrong retirement operation for this lease' }); return }
         fence.committed = true
         reply(fence.ready)
         // Keep the input fence closed while the response flushes. No client can submit work
         // between the native idle proof and shutdown. No timer/await reopens a committed fence.
-        setTimeout(() => shutdown('capability-reload'), 25)
+        const cause = fence.selfFresh ? 'self-fresh-continuity' : 'capability-reload'
+        setTimeout(() => shutdown(cause), 25)
       }
       return
     }
@@ -615,6 +644,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     }
     if (type === FRAME_DATA) {
       lastInputAt = Date.now()
+      inputSeq++
       child.terminal.write(payload) // keystrokes → child
       s.write(frame(FRAME_INPUT_ACK, ''))
     } else if (type === FRAME_RESIZE) {

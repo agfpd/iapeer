@@ -1716,6 +1716,7 @@ export async function sendMessage(
   const cfg = loadLifecycleConfig(env)
   const t0 = Date.now()
   const { makeInboundRuntimeSelector } = await import('../daemon/quotaRecovery.ts')
+  const { makeContinuityGate } = await import('../daemon/continuity.ts')
   const result = await routeSend(
     caller,
     {
@@ -1730,6 +1731,7 @@ export async function sendMessage(
     // daemon-restart-window send re-opens the stale-marker false-fresh.
     {
       wake: makeWakeFn(cfg, env),
+      continuityGate: makeContinuityGate(cfg, env),
       env,
       selectAgentRuntime: makeInboundRuntimeSelector(cfg, env),
       ephemeral: makeEphemeralRouteDeps(cfg, env, () => {}),
@@ -1956,7 +1958,7 @@ const VERBS: ReadonlyArray<{ sig: string; desc: string }> = [
   { sig: 'interrupt <peer> [runtime]', desc: 'interrupt the current turn (Escape) — context intact; no runtime = EVERY live runtime of the peer' },
   { sig: 'compact <peer> [runtime]', desc: 'compact the peer\'s dialogue (/compact); resumes clean-asleep first' },
   { sig: 'voice <open|close|status> <peer> [--json] [--mic-released]', desc: 'native Codex realtime voice (/voice) in the peer\'s live session — receipts from the voice helper process + rollout; idle-closed by the daemon' },
-  { sig: 'self-fresh', desc: '(agent self-call) mark /new eager-fresh + self-kill — the daemon relaunches fresh' },
+  { sig: 'self-fresh [--on-next-input | --message <text>]', desc: 'Agent self-call: legacy eager fresh; or park until the next work input, or start fresh with one continuation' },
   { sig: 'self-done', desc: '(agent self-call, ephemeral) silent finish: arm own quiet-reap, wake no one' },
   { sig: 'capability <list | register <decl.json> | sync <name> | unregister <name>>', desc: 'capability-plugin lifecycle: per-peer provision/unprovision on every agent endpoint (docs/21)' },
   { sig: 'native-memory <off|on> (--peer <p> | --all)', desc: "gate/restore runtimes' native memory (canonized lever; контракт «Слот памяти»)" },
@@ -3314,6 +3316,21 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         if (!addr) {
           errOut(`self-fresh: invalid PEER_IDENTITY "${identity}" — expected <runtime>-<personality>\n`)
           return 1
+        }
+        if (rest.length) {
+          const park = flags['on-next-input'] === true && rest.length === 1 && rest[0] === '--on-next-input'
+          const message = typeof flags.message === 'string' && !positionals.length &&
+            (rest.length === 2 && rest[0] === '--message' || rest.length === 1 && rest[0].startsWith('--message='))
+            ? flags.message : undefined
+          if (!park && message === undefined) return argErr(errOut, 'usage: iapeer self-fresh [--on-next-input | --message <text>]')
+          const hosting = env.IAPEER_HOST_TOKEN
+          if (!hosting) return argErr(errOut, 'self-fresh with flags requires a current continuity-capable supervised session')
+          const { requestContinuity } = await import('../daemon/continuity.ts')
+          const { defaultDaemonSocketPath } = await import('../daemon/index.ts')
+          const id = await requestContinuity(env.IAPEER_DAEMON_SOCKET?.trim() || defaultDaemonSocketPath({ env }),
+            env.IAPEER_BEARER_TOKEN?.trim(), { identity, hosting, message })
+          out(`self-fresh: daemon accepted transition ${id}\n`)
+          return 0
         }
         const cfg = loadLifecycleConfig(env)
         // Mark FIRST, kill SECOND: if the kill races ahead of the mark the daemon would

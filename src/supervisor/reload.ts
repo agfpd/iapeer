@@ -3,11 +3,22 @@
 import { connect } from 'node:net'
 import { FRAME_RELOAD, frame, makeFramer } from './protocol.ts'
 import { sockPath } from './paths.ts'
+import { join } from 'node:path'
 
-export interface ReloadReply { ok: boolean; pending?: boolean; error?: string; resumeRef?: string }
-export async function fenceHost(runDir: string, identity: string): Promise<{
+export const continuityRetirementPath = (runDir: string, identity: string) => join(runDir, `${identity}.continuity-retired`)
+
+export interface ReloadReply {
+  ok: boolean
+  pending?: boolean
+  error?: string
+  resumeRef?: string
+  inputSeq?: number
+  hosting?: string
+  nativeFile?: string
+}
+export async function fenceHost(runDir: string, identity: string, selfFresh = false): Promise<{
   ready: ReloadReply
-  retire: () => Promise<ReloadReply>
+  retire: (transition?: string) => Promise<ReloadReply>
   close: () => void
 }> {
   const socket = connect(sockPath(runDir, identity))
@@ -31,6 +42,6 @@ export async function fenceHost(runDir: string, identity: string): Promise<{
     receive = r => { clearTimeout(timer); receive = undefined; resolve(r) }
     socket.write(frame(FRAME_RELOAD, op))
   })
-  const ready = await request('acquire')
-  return { ready, retire: () => request('retire'), close: () => socket.destroy() }
+  const ready = await request(selfFresh ? 'acquire-self-fresh' : 'acquire')
+  return { ready, retire: transition => request(transition ? `retire-self-fresh:${transition}` : 'retire'), close: () => socket.destroy() }
 }

@@ -88,6 +88,8 @@ Commands an agent runs in its own session (require `PEER_IDENTITY` in the enviro
 | Command | What it does |
 |---|---|
 | `self-fresh` | Mark itself for a fresh restart and close its session — the daemon brings up a fresh one. |
+| `self-fresh --on-next-input` | Retire the current session; wait for routed work before starting fresh. |
+| `self-fresh --message <text>` | Save a one-off first message, then retire and start fresh without the launch seed. See [session continuity](25-session-continuity.md). |
 | `self-done` | Ephemeral worker: quietly finish, freeing the queue, waking no one. |
 
 ## Service

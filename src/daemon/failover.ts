@@ -11,6 +11,7 @@ import { deliveryCompleted, deliveryProcessed, routeSend, type RouteDeps } from 
 import { appendLifecycleEvent } from '../lifecycle/eventlog.ts'
 import { failureContainsTask, failureForTask, refusedBeforeWork, refusalReviewReason } from './failoverProof.ts'
 import type { NoticeBoard } from './notices.ts'
+import { transferringInput } from '../lifecycle/continuityStore.ts'
 
 const running = new Set<string>()
 const yieldTurn = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
@@ -81,6 +82,7 @@ export async function processFailovers(cfg: LifecycleConfig, env: NodeJS.Process
       // tasks so a long pass never starves the router's HTTP-MCP listener (incident 12.11: a 57 s
       // synchronous pass over 297 watching tasks every 60 s → peers' MCP clients timed out).
       await (seam.yieldTurn ?? yieldTurn)()
+      if (transferringInput(cfg, task)) continue
       if (['transferred', 'review', 'finished', 'released'].includes(task.state)) continue
       const peer = findPeer(readPeersIndex({ env }), task.personality)
       if (!peer || isLaunchdManaged(task.personality, env) || !failoverEnabled(peer.cwd)) continue

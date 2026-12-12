@@ -89,6 +89,7 @@ The sections are layered: from "install and use" to "understand the architecture
 
 Provider reliability: [23 — Provider failover](23-failover.md) describes refusal evidence,
 default-first routing, durable custody and native-session quarantine.
+Explicit session transitions: [session continuity](25-session-continuity.md).
 
 Built and working: the single router daemon, the messaging protocol (IAP), the peer registry, identity and its ABI, the lifecycle (wake, sleep, restart, supervision), runtime adapters for Claude, Codex, OpenCode, Telegram, and notifier, host install and onboarding, Telegram connection, the memory slot, capability plugins, and human approvals through Telegram/tray/CLI. A browser console is available through the separately installed `web-runtime` package.
 

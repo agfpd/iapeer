@@ -15,6 +15,12 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 
 export interface InflightEntry {
+  /** Exact native submission receipt (even when it was not pending). */
+  nativeDeliveryId?: string
+  /** Lower bound from the actual presentation gate, not the sender's wire timestamp. */
+  nativeWindowStartMs?: number
+  /** Continuation custody: report an interruption, never create a new submit. */
+  neverReplay?: true
   /** A separate durable acceptance reconciler owns the unknown paste; this ledger never replays it. */
   pendingDeliveryId?: string
   explicitRuntime?: true
@@ -106,6 +112,7 @@ export function settleFailoverInflight(stateDir: string, note: { identity: strin
 }
 
 export interface InflightSweepDeps {
+  transferring?: (e: InflightEntry) => boolean
   acceptance?: (id: string) => string | undefined
   /** Hosting token of a session that ENDED ITSELF (self-fresh) — its started entries are settled, not
    *  reported interrupted. Absent → none. */
@@ -157,6 +164,7 @@ export function sweepInflight(stateDir: string, identity: string, deps: Inflight
     }
   }
   for (const e of entries) {
+    if (deps.transferring?.(e)) { keep.push(e); continue }
     const acceptanceId = inflightAcceptanceId(e)
     if (acceptanceId) {
       const status = deps.acceptance?.(acceptanceId)
@@ -175,7 +183,7 @@ export function sweepInflight(stateDir: string, identity: string, deps: Inflight
     }
     // Codex native acceptance forbids replay, even if the receiving turn never answered. A
     // pending paste is owned above; after acceptance, death means interrupted work, not a retry.
-    if (e.runtime === 'codex' || acceptanceId) {
+    if (e.runtime === 'codex' || acceptanceId || e.neverReplay) {
       if (current !== null && current === e.sessionToken) keep.push(e)
       else interrupted.push(e)
       continue
