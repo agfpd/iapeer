@@ -13,6 +13,7 @@
 // This interface is FROZEN here (single author) so the per-runtime adapters can
 // be implemented independently against a known contract.
 
+import type { OpencodeInputRef } from '../opencode/control.ts'
 import type { Intelligence, Runtime } from '../core/constants.ts'
 import type { ApprovalMode } from '../identity/index.ts'
 import type { PublicPeerSummary } from '../registry/index.ts'
@@ -428,7 +429,7 @@ export interface RuntimeAdapter {
 
   /** Structural delivery (deliveryConfirm 'structural'): resolves ok only when THIS message is accepted
    *  and persisted by the runtime. */
-  deliver?(target: { personality: string; identity: string }, text: string, env: NodeJS.ProcessEnv): Promise<{ ok: boolean; error?: string; messageID?: string }>
+  deliver?(target: { personality: string; identity: string }, text: string, env: NodeJS.ProcessEnv, nativeInput?: OpencodeInputRef): Promise<{ ok: boolean; error?: string; messageID?: string; opencodeInput?: OpencodeInputRef }>
 
   /** Structural in-session control (interrupt, …). A runtime that declares it is controlled through
    *  THIS, not executeControl's pty key plan. Unsupported command → ok:false with an explicit reason. */
@@ -456,6 +457,7 @@ export interface PreparedLaunch {
 export interface LaunchConfig extends LaunchAdapterConfig {
   /** Write-ahead checkpoint, before the first native submit. Throw to prevent it. */
   beforeFirstInput?: () => void
+  beforeOpencodeInput?: (input: OpencodeInputRef) => void
   /** Stronger first-input receipt for a write-ahead submission. */
   confirmFirstInput?: () => boolean
   pluginTrustConfigPath?: string
@@ -490,6 +492,8 @@ export interface LaunchConfig extends LaunchAdapterConfig {
 }
 
 export interface LaunchResult {
+  opencodeInput?: OpencodeInputRef
+  inputUncertain?: true
   status: 'READY' | 'FAILED'
   identity: string
   process_address: string

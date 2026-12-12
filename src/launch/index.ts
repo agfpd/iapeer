@@ -14,7 +14,7 @@
 // decides WHEN/HOW-MANY and hands launch a fully-resolved LaunchSpec + adapter.
 
 import { existsSync, mkdirSync, statSync } from 'fs'
-import { dirname } from 'path'
+import { dirname, join } from 'path'
 import { type Runtime } from '../core/constants.ts'
 import { buildLaunchInvocation } from './invocation.ts'
 import { deliverHosted, hostSessionAlive, hostSessionToken, killPtyHost, markHostReady, startPtyHost, waitHostReady } from './ptyHost.ts'
@@ -264,15 +264,40 @@ export const launch: LaunchFn = async (
           killPtyHost(identity, env, { reason: 'launch-structural-never-ready' })
           return fail(identity, `never-became-ready (structural: ${r.reason ?? 'unknown'})`)
         }
-        markHostReady(identity, env, hostingToken)
+        if (!cfg.beforeOpencodeInput || !firstMessage.trim()) markHostReady(identity, env, hostingToken)
         for (const w of r.warnings ?? []) {
           if (!loggedWarnings.has(w)) appendLifecycleEvent(cfg.exitLogDir, { ev: 'launch-warning', identity, warning: w }, { env })
         }
         if (firstMessage.trim().length === 0) return ready(identity)
         if (!adapter.deliver) return fail(identity, 'structural runtime has no deliver hook')
-        const d = await adapter.deliver({ personality: spec.personality, identity }, firstMessage, env)
+        let allocated
+        if (cfg.beforeOpencodeInput) {
+          const { opencodeControl } = await import('../opencode/control.ts')
+          const { opencodePaths } = await import('../opencode/config.ts')
+          const response = await opencodeControl(join(opencodePaths(spec.personality, { env }).dir, 'control.sock'),
+            { op: 'allocateInput', launchID: readyToken })
+          if (!response.ok || response.launchID !== readyToken || !response.sessionID || !response.messageID) {
+            if (hostingToken === hostSessionToken(identity, env)) killPtyHost(identity, env, { reason: 'first-input-allocation-failed' })
+            return fail(identity, 'cannot allocate exact OpenCode input; nothing submitted')
+          }
+          allocated = { launchID: readyToken, sessionID: response.sessionID, messageID: response.messageID }
+          try { cfg.beforeOpencodeInput(allocated) }
+          catch {
+            if (hostingToken === hostSessionToken(identity, env)) killPtyHost(identity, env, { reason: 'first-input-checkpoint-failed' })
+            return fail(identity, 'cannot save OpenCode first-input checkpoint; nothing submitted')
+          }
+        }
+        const d = await adapter.deliver({ personality: spec.personality, identity }, firstMessage, env, allocated)
+        if (allocated) {
+          let published = false
+          try { markHostReady(identity, env, hostingToken); published = true }
+          catch { /* The durable checkpoint still owns the submit across replacement. */ }
+          if (!d.ok || !published || !hostSessionAlive(identity, env)) {
+            return { ...ready(identity), opencodeInput: allocated, inputUncertain: true }
+          }
+        }
         if (!d.ok) return fail(identity, `structural deliver failed: ${d.error}`)
-        return ready(identity)
+        return { ...ready(identity), opencodeInput: d.opencodeInput }
       }
       // BOOT: the supervisor's boot-driver dismisses startup dialogs internally; wait for the input
       // surface via the pane-log model, then deliver over the socket + ready-gate on a model turn —

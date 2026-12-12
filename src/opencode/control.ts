@@ -3,13 +3,22 @@
 // connection, one JSON response line back. Used for readiness, delivery, interrupt.
 import { connect } from 'node:net'
 
+export interface OpencodeInputRef {
+  launchID: string
+  sessionID: string
+  messageID: string
+}
+
 export type OpencodeControlRequest =
   | { op: 'ping' }
-  | { op: 'deliver'; text: string }
+  | { op: 'deliver'; text: string; input?: OpencodeInputRef }
+  | { op: 'allocateInput'; launchID: string }
   | { op: 'interrupt' }
   | { op: 'select' }
   | { op: 'compact' }
   | { op: 'prepareReload'; token: string; notBefore: number }
+  | { op: 'prepareContinuity'; token: string; launchID: string; notBefore: number; continuation?: boolean }
+  | { op: 'sealContinuity'; token: string; launchID: string }
   | { op: 'releaseReload'; token: string }
 
 export interface OpencodeControlResponse {
@@ -21,6 +30,8 @@ export interface OpencodeControlResponse {
   messageID?: string
   status?: string
   lastEventSeq?: number
+  outstandingID?: string
+  inputRevision?: number
 }
 
 export function opencodeControl(

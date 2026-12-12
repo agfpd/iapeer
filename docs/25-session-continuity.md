@@ -19,8 +19,8 @@ The transition is refused when work is unaccounted for, another input or approva
 is pending, or an operator is attached. It is not a way to interrupt arbitrary work. The
 daemon accepts the new flags over its local Unix socket only; the supervisor
 fences the exact old hosting during the transition. Older supervisors without
-that fence, launchd-owned endpoints, ephemeral workers and structural runtimes
-are not supported by these flags.
+that fence, launchd-owned endpoints and ephemeral workers are not supported.
+OpenCode has an additional native input fence described below.
 
 The first input starts with the reserved machine header
 `[iapeer continuation v1 id=<UUID>]` followed by LF and the continuation text,
@@ -101,3 +101,49 @@ turn-window/rebind heuristics can mask an incorrect parser result.
 An older Web parser that does not read Codex's
 `event_msg/item_completed/UserMessage` cannot be used as evidence that the
 quote was suppressed.
+
+## Supervised OpenCode
+
+The OpenCode adapter uses the same transition store, Unix control endpoint and
+retirement receipt, but not PTY input acknowledgement as proof of IAP input.
+The old supervisor holds its input/attach gate and obtains a lease from the
+core-owned OpenCode plugin. The plugin checks pending native work and approvals,
+and seals the same launch, session and input revision before retirement. A
+prepared transition cannot retire a replacement generation. A hosting with
+direct PTY input since launch is conservatively refused: the PTY byte count does
+not prove a native submit or establish which message it submitted. Use ordinary
+routed IAP for a continuity-managed hosting. The gate does not claim ownership
+over a separate or externally attached OpenCode server.
+
+An idle plugin can park or accept a one-off first input. A busy one may accept
+a continuation only with a single outstanding native input that matches a
+started IAP in this hosting's ledger. Existing hosting generations without the
+new gate or exact custody are not force-replaced. Native approval and other
+pending input block retirement. In OpenCode 1.19.3 the native chat hook runs
+before user persistence; pending work is checked both at acquire and at seal.
+
+The first input uses a one-use native allocation. Foundation checkpoints the
+new launch, native session and message ID before submit, including for the
+first ordinary IAP after a park. Acknowledgement requires the durable native
+user metadata and its text part. On ambiguity, a matching journal record settles
+the checkpoint; a missing or rotated-away record is not a negative receipt.
+Neither the original input nor the continuation is resent. Old and replacement
+processes with identical input text do not share proof. The public command and
+envelope are unchanged; bridges continue using the existing v1 leading header.
+
+For an isolated native proof, use an installed OpenCode binary and a seed
+config containing the native plugin package (no provider credentials are
+copied):
+
+```sh
+bun scripts/proof-opencode-continuity.ts /path/to/compiled-iapeer \
+  /path/to/opencode /path/to/seed-config /path/to/evidence \
+  /path/to/compatible-web-runtime/src/cli.ts
+```
+
+Omit the last argument to check only parking and routed first input. The Web
+pass uses the actual loopback Web bridge and native Bash tool with a local
+model stub. For an ACK-cut contrast, use a separate test binary whose sole
+change is to withhold the continuation deliver reply after `await persisted`;
+pass `--ack-cut` after the Web CLI argument. The stand restarts the daemon while
+`sending` is durable and checks that the new native input occurs only once.

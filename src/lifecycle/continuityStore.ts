@@ -3,6 +3,8 @@ import { join } from 'node:path'
 import { writeFileAtomic } from '../storage/index.ts'
 import type { LifecycleConfig } from './index.ts'
 import type { InflightEntry } from './inflight.ts'
+import type { OpencodeInputRef } from '../opencode/control.ts'
+import type { ReloadReply } from '../supervisor/reload.ts'
 
 export interface Continuity {
   id: string
@@ -11,6 +13,10 @@ export interface Continuity {
   old: string
   inputSeq: number
   transcriptCursor?: string
+  nativeCursor?: ReloadReply['nativeCursor']
+  opencodeInput?: OpencodeInputRef
+  parkedFirstText?: string
+  parkedFirstTopic?: string
   createdAt: number
   oldAgeMs?: number
   sincePreviousMs?: number
@@ -19,7 +25,7 @@ export interface Continuity {
   /** Absent on the first review candidate, whose native receipt used a suffix. */
   format?: 'v1'
   original?: InflightEntry
-  absorbedMaintenance?: Pick<InflightEntry, 'sessionToken' | 'rendered'>[]
+  absorbedMaintenance?: Pick<InflightEntry, 'sessionToken' | 'rendered' | 'opencodeInput'>[]
   submittedAt?: number
   newHosting?: string
   deliveryId?: string
@@ -47,9 +53,11 @@ export function saveContinuityOriginal(cfg: LifecycleConfig, r: Continuity): voi
   writeFileAtomic(continuityOriginalPath(cfg, r), JSON.stringify(r.original) + '\n')
 }
 
-export function transferringInput(cfg: LifecycleConfig, e: Pick<InflightEntry, 'identity' | 'sessionToken' | 'rendered'>): boolean {
+export function transferringInput(cfg: LifecycleConfig, e: Pick<InflightEntry, 'identity' | 'sessionToken' | 'rendered' | 'opencodeInput'>): boolean {
   const r = readContinuity(cfg, e.identity)
   if (!r || r.phase === 'cancelled') return false
   return [r.original, ...(r.absorbedMaintenance ?? [])].some(input =>
-    input?.sessionToken === e.sessionToken && input.rendered === e.rendered)
+    input?.sessionToken === e.sessionToken && (input.opencodeInput
+      ? e.opencodeInput?.messageID === input.opencodeInput.messageID && e.opencodeInput.launchID === input.opencodeInput.launchID
+      : input.rendered === e.rendered))
 }

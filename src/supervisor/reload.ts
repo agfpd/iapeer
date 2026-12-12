@@ -15,8 +15,9 @@ export interface ReloadReply {
   inputSeq?: number
   hosting?: string
   nativeFile?: string
+  nativeCursor?: { launchID: string; sessionID: string; revision: number; outstandingID?: string }
 }
-export async function fenceHost(runDir: string, identity: string, selfFresh = false): Promise<{
+export async function fenceHost(runDir: string, identity: string, selfFresh = false, hasMessage = false): Promise<{
   ready: ReloadReply
   retire: (transition?: string) => Promise<ReloadReply>
   close: () => void
@@ -42,6 +43,6 @@ export async function fenceHost(runDir: string, identity: string, selfFresh = fa
     receive = r => { clearTimeout(timer); receive = undefined; resolve(r) }
     socket.write(frame(FRAME_RELOAD, op))
   })
-  const ready = await request(selfFresh ? 'acquire-self-fresh' : 'acquire')
+  const ready = await request(selfFresh ? hasMessage ? 'acquire-self-fresh-message' : 'acquire-self-fresh' : 'acquire')
   return { ready, retire: transition => request(transition ? `retire-self-fresh:${transition}` : 'retire'), close: () => socket.destroy() }
 }

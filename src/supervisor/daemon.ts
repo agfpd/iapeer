@@ -272,7 +272,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   let writeSeq = 0
   let lastInputAt = 0
   let inputSeq = 0
-  type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean; selfFresh?: boolean }
+  type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean; selfFresh?: boolean; sealing?: boolean }
   let fence: Fence | undefined
   let fenceSeq = 0
   const structuralDir = env.IAPEER_OPENCODE_DIR
@@ -587,11 +587,35 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     if (type === FRAME_RELOAD) {
       const reply = (r: ReloadReply) => s.write(frame(FRAME_RELOAD, JSON.stringify(r)))
       const op = payload.toString()
-      if (op === 'acquire' || op === 'acquire-self-fresh') {
+      if (op === 'acquire' || op === 'acquire-self-fresh' || op === 'acquire-self-fresh-message') {
         if (fence || clients.size !== 1) { reply({ ok: false, pending: true, error: 'input/attach is active; waiting for an unattached turn boundary' }); return }
         const lease: Fence = { owner: s as object, token: `${process.pid}:${++fenceSeq}`, until: Date.now() + 4000 }
         fence = lease
-        if (op === 'acquire-self-fresh') {
+        if (op !== 'acquire') {
+          if (runtime === 'opencode' && structuralDir && env.IAPEER_OPENCODE_LAUNCH_ID) {
+            // A structural prompt can advance the native journal after earlier
+            // PTY keystrokes without proving those keystrokes actually submitted.
+            if (inputSeq !== 0) {
+              reply({ ok: false, error: 'OpenCode has terminal input not attributable by the native protocol' })
+              releaseFence()
+              return
+            }
+            const launchID = env.IAPEER_OPENCODE_LAUNCH_ID
+            lease.selfFresh = true
+            void opencodeControl(join(structuralDir, 'control.sock'), { op: 'prepareContinuity', token: lease.token,
+              launchID, notBefore: lastInputAt, continuation: op === 'acquire-self-fresh-message' }, 1000).then(r => {
+              if (fence !== lease) return
+              if (!r.ok || r.launchID !== launchID || !r.sessionID || r.inputRevision === undefined) {
+                reply({ ok: false, error: r.error ?? 'OpenCode continuity proof unavailable' })
+                releaseFence()
+                return
+              }
+              lease.ready = { ok: true, inputSeq, hosting: `host:${readFileSync(pid, 'utf8').trim()}`,
+                nativeCursor: { launchID, sessionID: r.sessionID, revision: r.inputRevision, outstandingID: r.outstandingID } }
+              reply(lease.ready)
+            }).catch(() => { if (fence === lease) { reply({ ok: false, error: 'OpenCode continuity fence failed' }); releaseFence() } })
+            return
+          }
           if (runtime !== 'codex' && runtime !== 'claude') {
             releaseFence()
             reply({ ok: false, error: 'self-fresh fence is not supported by this runtime' })
@@ -617,23 +641,38 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
           if (!r.ok) releaseFence()
         }).catch(e => { reply({ ok: false, error: String(e) }); releaseFence() })
       } else if (op === 'retire' || op.startsWith('retire-self-fresh:')) {
-        if (fence?.owner !== s || !fence.ready?.ok || fence.until < Date.now()) { reply({ ok: false, error: 'reload fence expired' }); return }
-        if (fence.selfFresh) {
-          const transition = /^retire-self-fresh:([0-9a-f-]{36})$/.exec(op)?.[1]
-          if (!transition) { reply({ ok: false, error: 'continuity retirement requires a transition ID' }); return }
-          try {
-            writeFileAtomic(continuityRetirementPath(runDir, session), JSON.stringify({ transition, hosting: fence.ready.hosting }) + '\n')
-          } catch {
-            reply({ ok: false, error: 'cannot persist supervisor retirement receipt' })
-            return
-          }
-        } else if (op !== 'retire') { reply({ ok: false, error: 'wrong retirement operation for this lease' }); return }
-        fence.committed = true
-        reply(fence.ready)
-        // Keep the input fence closed while the response flushes. No client can submit work
-        // between the native idle proof and shutdown. No timer/await reopens a committed fence.
-        const cause = fence.selfFresh ? 'self-fresh-continuity' : 'capability-reload'
-        setTimeout(() => shutdown(cause), 25)
+        if (fence?.owner !== s || !fence.ready?.ok || fence.sealing || fence.committed || fence.until < Date.now()) { reply({ ok: false, error: 'reload fence expired or in use' }); return }
+        const lease = fence
+        const retire = () => {
+          if (fence !== lease || !fence.ready?.ok || fence.until < Date.now()) { reply({ ok: false, error: 'reload fence expired' }); return }
+          if (fence.selfFresh) {
+            const transition = /^retire-self-fresh:([0-9a-f-]{36})$/.exec(op)?.[1]
+            if (!transition) { reply({ ok: false, error: 'continuity retirement requires a transition ID' }); return }
+            try {
+              writeFileAtomic(continuityRetirementPath(runDir, session), JSON.stringify({ transition, hosting: fence.ready.hosting }) + '\n')
+            } catch {
+              reply({ ok: false, error: 'cannot persist supervisor retirement receipt' })
+              return
+            }
+          } else if (op !== 'retire') { reply({ ok: false, error: 'wrong retirement operation for this lease' }); return }
+          fence.committed = true
+          reply(fence.ready)
+          // Keep the input fence closed while the response flushes. No client can submit work
+          // between the native idle proof and shutdown. No timer/await reopens a committed fence.
+          const cause = fence.selfFresh ? 'self-fresh-continuity' : 'capability-reload'
+          setTimeout(() => shutdown(cause), 25)
+        }
+        if (lease.selfFresh && lease.ready?.nativeCursor && structuralDir) {
+          if (!/^retire-self-fresh:[0-9a-f-]{36}$/.test(op)) { reply({ ok: false, error: 'continuity retirement requires a transition ID' }); return }
+          lease.sealing = true
+          const cursor = lease.ready.nativeCursor
+          void opencodeControl(join(structuralDir, 'control.sock'), { op: 'sealContinuity', token: lease.token, launchID: cursor.launchID }, 1000)
+            .then(r => {
+              if (fence !== lease) return
+              if (r.ok && r.launchID === cursor.launchID && r.sessionID === cursor.sessionID && r.inputRevision === cursor.revision && r.outstandingID === cursor.outstandingID) retire()
+              else { reply({ ok: false, error: r.error ?? 'OpenCode continuity proof changed' }); releaseFence() }
+            }).catch(() => { if (fence === lease) { reply({ ok: false, error: 'OpenCode continuity seal failed' }); releaseFence() } })
+        } else retire()
       }
       return
     }

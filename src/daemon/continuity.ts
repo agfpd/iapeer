@@ -10,7 +10,11 @@ import { sessionAlive } from '../supervisor/client.ts'
 import { listAcceptance, readAcceptance } from '../launch/acceptanceStore.ts'
 import { continuityRetirementPath, fenceHost } from '../supervisor/reload.ts'
 import { findPeer, readPeersIndex } from '../registry/index.ts'
-import { isEphemeralPeer, isLaunchdManaged, isStopped, hasNewEager, wakeOrSpawn, withWakeLock, type LifecycleConfig } from '../lifecycle/index.ts'
+import { adoptOpenCodeContinuity, isEphemeralPeer, isLaunchdManaged, isStopped, hasNewEager, wakeOrSpawn, withWakeLock, type LifecycleConfig } from '../lifecycle/index.ts'
+import { readOpencodeState } from '../opencode/journal.ts'
+import { opencodePaths } from '../opencode/config.ts'
+import { opencodeInputProof } from '../opencode/inputProof.ts'
+import type { OpencodeInputRef } from '../opencode/control.ts'
 import { readLimitPark } from '../lifecycle/limitpark.ts'
 import { listFailoverTasks, saveFailoverTask } from '../lifecycle/failover.ts'
 import { inflightAcceptanceId, readInflight, recordInflight, settleFailoverInflight, unfinishedInflight, type InflightEntry } from '../lifecycle/inflight.ts'
@@ -21,7 +25,7 @@ import { SELF_FRESH_PATH } from './index.ts'
 
 export interface FreshRequest { identity: string; hosting: string; message?: string }
 type Env = NodeJS.ProcessEnv
-const supported = (runtime: string) => runtime === 'claude' || runtime === 'codex'
+const supported = (runtime: string) => runtime === 'claude' || runtime === 'codex' || runtime === 'opencode'
 const runDir = (cfg: LifecycleConfig, env: Env) => cfg.supervisorRunDir ?? hostRunDir(env)
 const active = (r?: Continuity) => !!r && !['delivered', 'cancelled'].includes(r.phase)
 const trace = (cfg: LifecycleConfig, env: Env, r: Continuity, action = r.phase as string, newHosting?: string | null) =>
@@ -52,7 +56,8 @@ export function makeContinuityGate(cfg: LifecycleConfig, env: Env): NonNullable<
           await dispatch(cfg, env, state)
         }
         const after = readContinuity(cfg, identity)
-        if (after?.phase === 'closing' || after?.phase === 'ready' || after?.phase === 'blocked') return err('session transition not ready; message NOT delivered')
+        if (after?.phase === 'closing' || after?.phase === 'ready' || after?.phase === 'blocked' ||
+            (addr.runtime === 'opencode' && (after?.phase === 'sending' || after?.phase === 'uncertain'))) return err('session transition not ready; message NOT delivered')
         if (!work && after?.phase === 'parked') return err('peer parked for next work input; maintenance NOT delivered')
         return route()
       })
@@ -102,9 +107,10 @@ async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Pro
     return
   }
   if (observed) {
-    const lease = await fenceHost(runDir(cfg, env), r.identity, true)
+    const lease = await fenceHost(runDir(cfg, env), r.identity, true, r.message !== undefined)
     try {
-      if (lease.ready.ok && (lease.ready.hosting !== r.old || lease.ready.inputSeq !== r.inputSeq)) {
+      if (lease.ready.ok && (lease.ready.hosting !== r.old || lease.ready.inputSeq !== r.inputSeq ||
+          JSON.stringify(lease.ready.nativeCursor) !== JSON.stringify(r.nativeCursor))) {
         saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled-new-input')
         return
       }
@@ -125,7 +131,7 @@ async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Pro
   // reconciliation also consult the durable claim across a daemon restart.
   if (r.original) {
     for (const task of listFailoverTasks(cfg)) {
-      if (task.identity !== r.identity || task.sessionToken !== r.old || task.rendered !== r.original.rendered || task.state !== 'watching') continue
+      if (task.identity !== r.identity || task.sessionToken !== r.old || !sameInput(task, r.original) || task.state !== 'watching') continue
       saveFailoverTask(cfg, { ...task, state: 'released', reviewReason: 'session-continuity' })
     }
     settleFailoverInflight(cfg.stateDir, r.original)
@@ -136,12 +142,19 @@ async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Pro
   trace(cfg, env, next)
 }
 
+function sameInput(a: Pick<InflightEntry, 'opencodeInput' | 'rendered'>, b?: Pick<InflightEntry, 'opencodeInput' | 'rendered'>): boolean {
+  if (!b) return false
+  return b.opencodeInput
+    ? a.opencodeInput?.messageID === b.opencodeInput.messageID && a.opencodeInput.launchID === b.opencodeInput.launchID && a.opencodeInput.sessionID === b.opencodeInput.sessionID
+    : a.rendered === b.rendered
+}
+
 export async function beginContinuity(
   cfg: LifecycleConfig, env: Env, input: FreshRequest, locallyPending: (identity: string) => boolean,
   persist = saveContinuity,
 ): Promise<Result<string>> {
   const addr = parseSessionName(input.identity)
-  if (!addr || !supported(addr.runtime) || !/^host:\d+ .+$/.test(input.hosting)) return err('requires a current supervised Claude or Codex session')
+  if (!addr || !supported(addr.runtime) || !/^host:\d+ .+$/.test(input.hosting)) return err('requires a current supervised agent session')
   if (input.message !== undefined && (!input.message.trim() || input.message.length > MAX_MESSAGE_LEN || /[\x00-\x08\x0b-\x1f\x7f]/.test(input.message))) {
     return err('continuation must be nonempty plain text within the message limit')
   }
@@ -153,17 +166,23 @@ export async function beginContinuity(
         !retireAllowed(cfg, env, { identity, cwd: peer.cwd })) return err('stale or ineligible session; nothing retired')
     const previous = readContinuity(cfg, identity)
     if (active(previous)) return err('another transition is already in custody')
-    const lease = await fenceHost(runDir(cfg, env), identity, true)
+    const lease = await fenceHost(runDir(cfg, env), identity, true, input.message !== undefined)
     try {
-      if (!lease.ready.ok || lease.ready.hosting !== old || lease.ready.inputSeq === undefined || !retireAllowed(cfg, env, { identity, cwd: peer.cwd })) {
+      if (!lease.ready.ok || lease.ready.hosting !== old || lease.ready.inputSeq === undefined ||
+          (addr.runtime === 'opencode' && !lease.ready.nativeCursor) || !retireAllowed(cfg, env, { identity, cwd: peer.cwd })) {
         return err(lease.ready.error ?? 'cannot fence current hosting; nothing retired')
       }
       if (locallyPending(identity)) return err('input or approval is pending; nothing retired')
       if (previous?.message !== undefined && previous.newHosting === old && !deliveryCompleted({
-        ...addr, cwd: peer.cwd, ts: previous.submittedAt ?? previous.createdAt, rendered: firstMessage(cfg, previous),
+        ...addr, cwd: peer.cwd, opencodeInput: previous.opencodeInput, ts: previous.submittedAt ?? previous.createdAt, rendered: firstMessage(cfg, previous),
       }, env)) return err('the previous continuation has not finished; nothing retired')
       const dir = runDir(cfg, env)
       const probe = (e: InflightEntry) => {
+        if (e.runtime === 'opencode') {
+          const cursor = lease.ready.nativeCursor, ref = e.opencodeInput
+          return cursor && ref && ref.launchID === cursor.launchID && ref.sessionID === cursor.sessionID
+            && ref.messageID === cursor.outstandingID ? e : undefined
+        }
         if (e.runtime === 'claude') return lease.ready.nativeFile && e.nativeWindowStartMs !== undefined
           ? { ...e, file: lease.ready.nativeFile, afterMs: e.nativeWindowStartMs } : undefined
         const id = e.nativeDeliveryId ?? e.pendingDeliveryId
@@ -175,6 +194,12 @@ export async function beginContinuity(
           ? { ...e, rendered: receipt.message, evidenceEnv: { ...env, CODEX_HOME: receipt.home } } : undefined
       }
       const unfinished = unfinishedInflight(cfg.stateDir, identity, { sessionToken: old, completed: e => {
+        // The OpenCode gate checked all structural submissions in this launch.
+        // Leave only the exact outstanding native input for provenance checks.
+        if (addr.runtime === 'opencode') return !!lease.ready.nativeCursor &&
+          (!lease.ready.nativeCursor.outstandingID ||
+           e.opencodeInput !== undefined && e.opencodeInput.messageID !== lease.ready.nativeCursor.outstandingID &&
+           deliveryCompleted(e, env))
         const exact = probe(e)
         return !!exact && deliveryCompleted(exact, 'evidenceEnv' in exact ? exact.evidenceEnv : env)
       } })
@@ -182,6 +207,9 @@ export async function beginContinuity(
         r.token.trim().replace(/^host:/, '') === old.slice(5) && ['prepared', 'sending', 'pending', 'unresolved'].includes(r.status))
       if (receipts.length > 0) return err('native input acceptance is unresolved; nothing retired')
       const work = unfinished.filter(e => e.caller.runtime !== 'core')
+      if (addr.runtime === 'opencode' && lease.ready.nativeCursor?.outstandingID &&
+          (work.length !== 1 || !work[0]?.opencodeInput || work[0].opencodeInput.messageID !== lease.ready.nativeCursor.outstandingID))
+        return err('OpenCode outstanding input has no exact IAP custody')
       if (work.length > 1 || (input.message === undefined && work.length)) return err('other work is unfinished; nothing retired')
       for (const e of unfinished) {
         const acceptance = inflightAcceptanceId(e)
@@ -193,16 +221,17 @@ export async function beginContinuity(
       }
       const original = work[0]
       if (listFailoverTasks(cfg).some(t => t.identity === identity && (t.state !== 'watching' ||
-          (t.sessionToken === old && !deliveryCompleted(t, env) && t.rendered !== original?.rendered)))) {
+          (t.sessionToken === old && !deliveryCompleted(t, env) && !sameInput(t, original))))) {
         return err('unfinished provider-failover work; nothing retired')
       }
       const r: Continuity = { id: randomUUID(), identity, cwd: peer.cwd, old, inputSeq: lease.ready.inputSeq,
+        nativeCursor: lease.ready.nativeCursor,
         createdAt: Date.now(), phase: 'closing', message: input.message, format: 'v1', original,
-        absorbedMaintenance: unfinished.filter(e => e.caller.runtime === 'core').map(({ sessionToken, rendered }) => ({ sessionToken, rendered })) }
+        absorbedMaintenance: unfinished.filter(e => e.caller.runtime === 'core').map(({ sessionToken, rendered, opencodeInput }) => ({ sessionToken, rendered, opencodeInput })) }
       const started = hostStartedMs(identity, env, dir)
       if (started !== null) r.oldAgeMs = Math.max(0, r.createdAt - started)
       if (previous) r.sincePreviousMs = Math.max(0, r.createdAt - previous.createdAt)
-      r.transcriptCursor = transcriptCursor(r, env)
+      if (addr.runtime !== 'opencode') r.transcriptCursor = transcriptCursor(r, env)
       if (original && input.message !== undefined) saveContinuityOriginal(cfg, r)
       persist(cfg, r) // Any failure here leaves the lease uncommitted.
       trace(cfg, env, r)
@@ -236,20 +265,24 @@ function recordAcceptedContinuation(cfg: LifecycleConfig, r: Continuity): void {
   const { caller, personality, runtime, cwd, sentAt, message, topic, attachments } = r.original
   recordInflight(cfg.stateDir, { id: r.id, identity: r.identity, sessionToken: r.newHosting,
     ts: r.submittedAt ?? r.createdAt, sentAt, caller, personality, runtime, cwd, message, topic, attachments,
-    nativeDeliveryId: r.deliveryId, nativeWindowStartMs: r.submittedAt, rendered: firstMessage(cfg, r), neverReplay: true })
+    nativeDeliveryId: r.deliveryId, opencodeInput: r.opencodeInput, nativeWindowStartMs: r.submittedAt, rendered: firstMessage(cfg, r), neverReplay: true })
 }
 
 async function dispatch(cfg: LifecycleConfig, env: Env, r: Continuity): Promise<void> {
   const addr = parseSessionName(r.identity)!
   if (!retireAllowed(cfg, env, r)) return
   const task = firstMessage(cfg, r)
+  const checkpoint = (opencodeInput?: OpencodeInputRef) => {
+    const next = { ...r, opencodeInput, phase: 'sending' as const, submittedAt: Date.now(),
+      newHosting: current(cfg, env, r.identity) ?? undefined }
+    saveContinuity(cfg, next)
+    r = next
+    trace(cfg, env, r, 'sending', r.newHosting)
+  }
   const result = await wakeOrSpawn({ ...addr, task, topic: r.original?.topic, continuityId: r.id,
     confirmFirstInput: () => deliveryLanded({ ...addr, cwd: r.cwd, ts: r.submittedAt!, rendered: task }, env),
-    beforeFirstInput: () => {
-      r = { ...r, phase: 'sending', submittedAt: Date.now(), newHosting: current(cfg, env, r.identity) ?? undefined }
-      saveContinuity(cfg, r)
-      trace(cfg, env, r, 'sending', current(cfg, env, r.identity))
-    } }, { cfg, env })
+    beforeFirstInput: () => checkpoint(),
+    beforeOpencodeInput: checkpoint }, { cfg, env })
   if (r.phase !== 'sending') {
     if (result.status === 'FAILED' && !result.stopped) {
       saveContinuity(cfg, { ...r, phase: 'blocked' })
@@ -258,7 +291,7 @@ async function dispatch(cfg: LifecycleConfig, env: Env, r: Continuity): Promise<
     return
   }
   const next: Continuity = { ...r, deliveryId: result.deliveryId,
-    phase: result.status === 'READY' && result.taskDelivered && !result.acceptance ? 'delivered' : 'uncertain' }
+    phase: result.status === 'READY' && result.taskDelivered && !result.acceptance && !result.inputUncertain ? 'delivered' : 'uncertain' }
   if (next.phase === 'delivered') recordAcceptedContinuation(cfg, next)
   saveContinuity(cfg, next)
   trace(cfg, env, next, next.phase, current(cfg, env, r.identity))
@@ -283,13 +316,28 @@ export async function processContinuities(cfg: LifecycleConfig, env: Env, only?:
               r.message.startsWith(firstMessage(cfg, next) + '\n[iapeer deliveryId=')) : undefined
           // The unique marker is appended to the actual input, not a generic
           // transcript mtime. No evidence is a reason to hold, never to replay.
-          const found = receipt?.status === 'delivered' || deliveryLanded({
+          const found = addr.runtime === 'opencode'
+            ? !!next.opencodeInput && opencodeInputProof(opencodePaths(addr.personality, { env }).dir, identity,
+              next.opencodeInput, next.parkedFirstText ?? firstMessage(cfg, next)).landed
+            : receipt?.status === 'delivered' || deliveryLanded({
             ...addr, cwd: next.cwd, ts: next.submittedAt ?? next.createdAt, rendered: firstMessage(cfg, next),
           }, env)
           const phase = found ? 'delivered' : 'uncertain'
           if (next.phase !== phase) {
-            const settled: Continuity = { ...next, phase, deliveryId: receipt?.id ?? next.deliveryId }
-            if (phase === 'delivered') recordAcceptedContinuation(cfg, settled)
+            if (phase === 'delivered' && addr.runtime === 'opencode' && next.newHosting && next.opencodeInput) {
+              await withWakeLock(cfg, identity, async () => {
+                const state = readOpencodeState(opencodePaths(addr.personality, { env }).state)
+                if (state?.identity === identity && state.launchID === next.opencodeInput?.launchID &&
+                    state.sessionID === next.opencodeInput?.sessionID && retireAllowed(cfg, env, next)) {
+                  adoptOpenCodeContinuity(cfg, env, { ...addr, identity, cwd: next.cwd, wokeAt: next.submittedAt ?? next.createdAt },
+                    next.newHosting!, next.parkedFirstTopic ?? next.original?.topic)
+                }
+              })
+            }
+            const settled: Continuity = { ...next, phase,
+              ...(phase === 'delivered' ? { parkedFirstText: undefined, parkedFirstTopic: undefined } : {}),
+              deliveryId: receipt?.id ?? next.deliveryId }
+            if (phase === 'delivered' && next.parkedFirstText === undefined) recordAcceptedContinuation(cfg, settled)
             saveContinuity(cfg, settled)
             trace(cfg, env, settled, phase, current(cfg, env, identity))
           }

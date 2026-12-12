@@ -179,28 +179,48 @@ async function server(input) {
 
   // ── message acknowledgements: resolved by the native persist event ──────────
   const waiters = new Map()
-  function awaitPersisted(messageID) {
+  function awaitPersisted(messageID, sessionID, text) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         waiters.delete(messageID)
         reject(new Error('message ' + messageID + ' not persisted within ' + DELIVER_ACK_MS + 'ms'))
       }, DELIVER_ACK_MS)
-      waiters.set(messageID, () => {
+      waiters.set(messageID, { sessionID, text, user: false, part: false, done: () => {
         clearTimeout(timer)
         waiters.delete(messageID)
         resolve()
-      })
+      } })
     })
   }
 
   let reloadFence = null
   let inputOperations = 0
   const pendingInputs = new Set()
+  // Unlike the reload convenience set, a native abort acknowledgement does not
+  // prove that every previously submitted input was settled.
+  const unsettledInputs = new Set()
+  const startedInputs = new Set()
+  const pendingApprovals = new Set()
+  let allocation
+  let inputRevision = 0
   let lastNativeUserAt = 0
+  function continuityIdle(notBefore, continuation) {
+    if (inputOperations || pendingApprovals.size || approvals.size || !state.sessionID || (notBefore && lastNativeUserAt <= notBefore)) return false
+    if (!unsettledInputs.size) return state.status === 'idle'
+    if (!continuation) return false
+    const [active] = unsettledInputs
+    return state.status === 'busy' && unsettledInputs.size === 1 && startedInputs.has(active)
+  }
+  function continuitySnapshot(continuation) {
+    return { ok: true, launchID, sessionID: state.sessionID, lastEventSeq: state.lastEventSeq, inputRevision,
+      ...(continuation ? { outstandingID: [...unsettledInputs][0] } : {}) }
+  }
   async function handle(req) {
-    if (reloadFence && reloadFence.until < Date.now()) reloadFence = null
+    if (reloadFence && !reloadFence.sealed && reloadFence.until < Date.now()) reloadFence = null
+    if (reloadFence?.continuity && ['deliver', 'compact', 'interrupt', 'select', 'allocateInput'].includes(req?.op))
+      return { ok: false, error: 'session is fenced for continuity; input not submitted' }
     if (req && (req.op === 'deliver' || req.op === 'compact') && reloadFence) return { ok: false, error: 'session is reloading; retry shortly' }
-    if (req && (req.op === 'deliver' || req.op === 'compact')) {
+    if (req && ['deliver', 'compact', 'interrupt', 'select'].includes(req.op)) {
       inputOperations++
       try { return await handleInput(req) } finally { inputOperations-- }
     }
@@ -208,6 +228,20 @@ async function server(input) {
   }
   async function handleInput(req) {
     switch (req && req.op) {
+      case 'prepareContinuity': {
+        if (req.launchID !== launchID || reloadFence || !continuityIdle(req.notBefore, req.continuation))
+          return { ok: false, error: 'OpenCode has unaccounted input, active work or approval' }
+        reloadFence = { token: req.token, until: Date.now() + 5000, continuity: true,
+          before: req.notBefore, continuation: req.continuation, revision: inputRevision, sessionID: state.sessionID }
+        return continuitySnapshot(req.continuation)
+      }
+      case 'sealContinuity':
+        if (!reloadFence?.continuity || reloadFence.sealed || req.launchID !== launchID ||
+            reloadFence.token !== req.token || !continuityIdle(reloadFence.before, reloadFence.continuation) ||
+            reloadFence.revision !== inputRevision || reloadFence.sessionID !== state.sessionID)
+          return { ok: false, error: 'OpenCode input or session changed during continuity' }
+        reloadFence.sealed = true
+        return continuitySnapshot(reloadFence.continuation)
       case 'prepareReload':
         if (reloadFence || inputOperations || pendingInputs.size || state.status !== 'idle' || !state.sessionID || lastNativeUserAt < req.notBefore) return { ok: false, error: 'native OpenCode is busy or accepting input' }
         reloadFence = { token: req.token, until: Date.now() + 5000 }
@@ -217,12 +251,24 @@ async function server(input) {
         return { ok: true }
       case 'ping':
         return { ok: true, identity, launchID, sessionID: state.sessionID, status: state.status, lastEventSeq: state.lastEventSeq }
+      case 'allocateInput': {
+        if (req.launchID !== launchID || !state.sessionID || state.status !== 'idle' || inputOperations || unsettledInputs.size)
+          return { ok: false, error: 'cannot allocate first input for this generation' }
+        allocation = { launchID, sessionID: state.sessionID, messageID: ascendingId('msg') }
+        return { ok: true, ...allocation }
+      }
       case 'deliver': {
         if (typeof req.text !== 'string' || !req.text) return { ok: false, error: 'deliver: empty text' }
         const sessionID = await ensureSession()
-        const messageID = ascendingId('msg')
+        if (req.input && (!allocation || req.input.launchID !== launchID ||
+            req.input.sessionID !== sessionID || req.input.messageID !== allocation.messageID))
+          return { ok: false, error: 'wrong or already used OpenCode input allocation' }
+        const messageID = req.input?.messageID ?? ascendingId('msg')
+        allocation = undefined
         pendingInputs.add(messageID)
-        const persisted = awaitPersisted(messageID)
+        unsettledInputs.add(messageID)
+        inputRevision++
+        const persisted = awaitPersisted(messageID, sessionID, req.text)
         const res = await client.session.promptAsync({
           path: { id: sessionID },
           body: { messageID, agent: 'iapeer', parts: [{ type: 'text', text: req.text }] },
@@ -234,7 +280,7 @@ async function server(input) {
           return { ok: false, error: 'prompt_async: ' + JSON.stringify(res.error) }
         }
         await persisted
-        return { ok: true, sessionID, messageID }
+        return { ok: true, launchID, sessionID, messageID }
       }
       case 'interrupt': {
         if (!state.sessionID) return { ok: false, error: 'no session' }
@@ -436,20 +482,40 @@ async function server(input) {
   writeState()
 
   return {
+    'chat.message': async (request, output) => {
+      if (request.sessionID !== state.sessionID) return
+      if (reloadFence?.continuity) {
+        if (reloadFence.sealed || reloadFence.until >= Date.now()) throw new Error('OpenCode session is fenced for continuity')
+        reloadFence = null
+      }
+      // 1.19.3 awaits this hook before persisting a native user message.
+      // Track the pre-persist gap, not just session.status or a later event.
+      unsettledInputs.add(output.message.id)
+      inputRevision++
+    },
     event: async ({ event }) => {
       const type = event && event.type
       if (!JOURNALED.has(type)) return
       const p = event.properties
       const sessionID = sessionOf(type, p)
-      if (type === 'message.updated' && p && p.info && waiters.has(p.info.id)) waiters.get(p.info.id)()
       if (type === 'message.updated' && p && sessionID === state.sessionID) noteModel(p.info)
       if (type === 'message.updated' && p && sessionID === state.sessionID) {
         if (p.info?.role === 'user') lastNativeUserAt = Math.max(lastNativeUserAt, p.info.time?.created ?? 0)
-        if (p.info?.role === 'assistant' && p.info.time?.completed && ['stop', 'length', 'content-filter'].includes(p.info.finish)) pendingInputs.delete(p.info.parentID)
+        if (p.info?.role === 'assistant' && unsettledInputs.has(p.info.parentID)) startedInputs.add(p.info.parentID)
+        if (p.info?.role === 'assistant' && p.info.time?.completed && ['stop', 'length', 'content-filter'].includes(p.info.finish)) {
+          pendingInputs.delete(p.info.parentID)
+          if (unsettledInputs.delete(p.info.parentID)) inputRevision++
+          startedInputs.delete(p.info.parentID)
+        }
       }
+      if (type === 'permission.asked' && typeof p.id === 'string' && !pendingApprovals.has(p.id)) {
+        pendingApprovals.add(p.id); inputRevision++
+      }
+      if (type === 'permission.replied' && pendingApprovals.delete(p.requestID)) inputRevision++
       if (gated && type === 'permission.asked' && p && typeof p.id === 'string' && !approvals.has(p.id)) void brokerApproval(p)
       if (type === 'permission.replied' && p && approvals.has(p.requestID)) approvals.get(p.requestID).abort()
       if (sessionID && sessionID === state.sessionID) {
+        const beforeStatus = state.status
         if (type === 'session.status' && p.status) {
           state.status = p.status.type === 'busy' || p.status.type === 'retry' ? 'busy' : p.status.type === 'idle' ? 'idle' : state.status
           delete state.error
@@ -460,10 +526,17 @@ async function server(input) {
           state.status = 'error'
           state.error = JSON.stringify(p.error ?? null)
         }
+        if (beforeStatus !== state.status) inputRevision++
       }
       journal(type, p, event.id ?? null, sessionID)
       if (type === 'session.compacted' && sessionID === state.sessionID) compactedAfter = seq
       writeState()
+      const expected = waiters.get(type === 'message.updated' ? p?.info?.id : p?.part?.messageID)
+      if (expected?.sessionID === sessionID) {
+        if (type === 'message.updated' && p.info?.role === 'user') expected.user = true
+        if (type === 'message.part.updated' && p.part?.type === 'text' && p.part.text === expected.text) expected.part = true
+        if (expected.user && expected.part) expected.done()
+      }
     },
     dispose: async () => {
       for (const c of approvals.values()) c.abort()

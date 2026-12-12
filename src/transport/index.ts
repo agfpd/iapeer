@@ -13,6 +13,8 @@
 // runtime's adapter.deliveryMarkers. The poll/re-press logic is untouched; only the
 // marker SOURCE moved, so the timing behaviour is identical.
 
+import type { OpencodeInputRef } from '../opencode/control.ts'
+import { opencodeInputProof } from '../opencode/inputProof.ts'
 import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
@@ -373,7 +375,7 @@ export interface WarmDeliverSeam {
 // through the SINGLE daemon process; a rare CLI in-process `iapeer send` is a separate process this chain
 // does not span (fully hermetic serialization would live in the supervisor as a per-session transaction).
 const deliverTails = new Map<string, Promise<unknown>>()
-export type WarmReceipt = void | Pick<DeliverResult, 'acceptance' | 'deliveryId'>
+export type WarmReceipt = void | (Pick<DeliverResult, 'acceptance' | 'deliveryId'> & { opencodeInput?: OpencodeInputRef })
 function acceptanceResult(receipt: WarmReceipt): Pick<RouteResult, 'queued' | 'queuedBy' | 'acceptance' | 'deliveryId'> {
   return receipt?.acceptance === 'pending'
     ? { queued: true, queuedBy: 'acceptance', acceptance: 'pending', deliveryId: receipt.deliveryId }
@@ -435,7 +437,7 @@ async function deliverViaHost(
     if (!r.ok) {
       return err(`peer "${target.personality}" (${target.runtime}) deliver failed: ${r.error ?? 'unknown error'}; message NOT delivered`)
     }
-    return ok(undefined)
+    return ok({ opencodeInput: r.opencodeInput })
   }
   // Baseline the transcript/session-jsonl file SIZES BEFORE delivery (per-runtime candidate files).
   // The landed-confirm reads ONLY the bytes appended past this baseline, so a record carrying our
@@ -890,6 +892,7 @@ export function transcriptCarriesEnvelope(
 /** The shape transport needs to judge one inflight delivery (a subset of lifecycle's InflightEntry —
  *  transport never imports lifecycle). */
 export interface ProcessedProbe {
+  opencodeInput?: OpencodeInputRef
   /** Restrict a provenance probe to the transcript that actually reported the limit. */
   file?: string
   /** Old occurrences of the same compact envelope are not this submission. */
@@ -899,6 +902,13 @@ export interface ProcessedProbe {
   cwd: string
   ts: number
   rendered: string
+}
+
+function explicitOpencodeProof(probe: ProcessedProbe, env: NodeJS.ProcessEnv, beforeMs?: number) {
+  const dir = endpointPrivateDir('opencode', probe.personality, { env })
+  return dir && probe.opencodeInput
+    ? opencodeInputProof(dir, `opencode-${probe.personality}`, probe.opencodeInput, undefined, beforeMs)
+    : undefined
 }
 
 const PROCESSED_TAIL_BYTES = 16 * 1024 * 1024
@@ -978,6 +988,7 @@ function claudeDeliveryState(tail: string, needles: string[], successOnly = fals
  * a false negative costs a duplicate redelivery, never a silent loss.
  */
 export function deliveryProcessed(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (probe.opencodeInput) return explicitOpencodeProof(probe, env)?.started === true
   const needles = confirmNeedles(probe.rendered)
   if (!needles.length || needles.every(n => !n)) return false
   if (getAdapter(probe.runtime).deliveryConfirm === 'structural') {
@@ -1056,6 +1067,7 @@ function isInterruptMarkerLine(o: { message?: unknown }): boolean {
 }
 
 export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env, beforeMs?: number, successOnly = false): boolean {
+  if (probe.opencodeInput) return explicitOpencodeProof(probe, env, beforeMs)?.completed === true
   const needles = confirmNeedles(probe.rendered)
   if (!needles.length || needles.every(n => !n)) return false
   if (getAdapter(probe.runtime).deliveryConfirm === 'structural') {
@@ -1137,6 +1149,7 @@ export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
  * always landed: their delivery ack is a native persistence ack.
  */
 export function deliveryLanded(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (probe.opencodeInput) return explicitOpencodeProof(probe, env)?.landed === true
   if (getAdapter(probe.runtime).deliveryConfirm === 'structural') return true
   const needles = confirmNeedles(probe.rendered)
   if (!needles.length || needles.every(n => !n)) return false
@@ -1164,6 +1177,8 @@ export function deliveryLanded(probe: ProcessedProbe, env: NodeJS.ProcessEnv = p
 
 /** One confirmed delivery to an AGENT endpoint, as transport reports it to the inflight ledger. */
 export interface InflightNote {
+  neverReplay?: true
+  opencodeInput?: OpencodeInputRef
   nativeDeliveryId?: string
   nativeWindowStartMs?: number
   fifoOrderNs?: string
@@ -1501,6 +1516,9 @@ export interface WakeRequest {
   workInput?: boolean
 }
 export interface WakeOutcome {
+  opencodeInput?: OpencodeInputRef
+  inputUncertain?: true
+  inputHosting?: string
   status: 'READY' | 'FAILED'
   woke: boolean
   runtime?: string
@@ -1671,7 +1689,7 @@ function noteTopic(deps: RouteDeps, identity: string, topic: string | undefined)
   }
 }
 
-type InflightInfo = { failoverEligible?: true; failoverVisited?: string[]; failoverTaskId?: string; pendingDeliveryId?: string; nativeDeliveryId?: string; nativeWindowStartMs?: number; coreNotice?: boolean; acceptedAtMs?: number; sentAt: string; caller: ResolvedCaller; message: string; topic?: string; attachments?: string[]; envelope: string; unconfirmed?: boolean; explicitRuntime?: true }
+type InflightInfo = { neverReplay?: true; inputHosting?: string; opencodeInput?: OpencodeInputRef; failoverEligible?: true; failoverVisited?: string[]; failoverTaskId?: string; pendingDeliveryId?: string; nativeDeliveryId?: string; nativeWindowStartMs?: number; coreNotice?: boolean; acceptedAtMs?: number; sentAt: string; caller: ResolvedCaller; message: string; topic?: string; attachments?: string[]; envelope: string; unconfirmed?: boolean; explicitRuntime?: true }
 
 /** Best-effort inflight record (OC07) — only for agent (tui) endpoints. */
 function noteInflight(
@@ -1691,13 +1709,15 @@ function noteInflight(
       acceptedAtMs: info.acceptedAtMs,
       pendingDeliveryId: info.pendingDeliveryId,
       nativeDeliveryId: info.nativeDeliveryId,
+      opencodeInput: info.opencodeInput,
+      neverReplay: info.neverReplay,
       nativeWindowStartMs: info.nativeWindowStartMs,
       sentAt: info.sentAt,
       identity: target.address,
       personality: target.personality,
       runtime: target.runtime,
       cwd,
-      sessionToken: hostSessionToken(target.address, env),
+      sessionToken: info.inputHosting ?? hostSessionToken(target.address, env),
       caller: { personality: info.caller.personality, runtime: info.caller.runtime },
       message: info.message,
       ...(info.explicitRuntime ? { explicitRuntime: true as const } : {}),
@@ -1909,7 +1929,7 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
           /* best-effort */
         }
         if (job.inflight) noteInflight({ noteInflight: opts.noteInflight }, job.target, job.peer.cwd,
-          { ...job.inflight, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId,
+          { ...job.inflight, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId, opencodeInput: delivered.value?.opencodeInput,
             pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, opts.env ?? process.env)
         try {
           opts.onDelivered?.(job.caller)
@@ -2242,7 +2262,7 @@ async function routeSendInner(
       if (!delivered.ok) return delivered
       noteTopic(deps, target.value.address, topic)
       noteDelivered(deps, target.value.address) // В7 — floor the idle proxy so this delivery isn't reaped away
-      noteInflight(deps, target.value, peer.cwd, { ...inflightInfo, unconfirmed, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId,
+      noteInflight(deps, target.value, peer.cwd, { ...inflightInfo, unconfirmed, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId, opencodeInput: delivered.value?.opencodeInput,
         pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
       return ok({
         ok: true,
@@ -2279,7 +2299,7 @@ async function routeSendInner(
         const delivered = await deliverWarm(revived.value, envelope, peer.cwd, {}, env)
         if (delivered.ok) {
           noteTopic(deps, revived.value.address, topic)
-          noteInflight(deps, revived.value, peer.cwd, { ...inflightInfo, nativeDeliveryId: delivered.value?.deliveryId,
+          noteInflight(deps, revived.value, peer.cwd, { ...inflightInfo, nativeDeliveryId: delivered.value?.deliveryId, opencodeInput: delivered.value?.opencodeInput,
             pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
           return ok({
             ok: true,
@@ -2303,6 +2323,15 @@ async function routeSendInner(
       // surface the explicit "stopped" reason (no "offline and wake failed" wrapping).
       if (woke.stopped) return err(woke.reason ?? `peer "${personality}" is stopped and not accepting messages`)
       return err(`peer "${personality}" offline and wake failed: ${woke.reason ?? 'unknown'}`)
+    }
+    if (woke.inputUncertain && woke.opencodeInput) {
+      // The parked wake owns a durable native submission; a failed liveness
+      // recheck cannot turn that uncertainty into a retry authorization.
+      const resolved = woke.runtime ?? runtime
+      if (!resolved) throw new Error('uncertain structural wake returned no identity')
+      noteInflight(deps, { personality, runtime: resolved, address: buildProcessAddress(resolved, personality), socketPath: '' },
+        peer.cwd, { ...inflightInfo, opencodeInput: woke.opencodeInput, neverReplay: true, inputHosting: woke.inputHosting }, env)
+      return ok({ ok: true, delivered_to: { personality, runtime: resolved }, woke: true, ts: sentAt, unconfirmed: true })
     }
     // verify-before-act: re-resolve the now-live target before declaring success.
     const live = resolvePeerDeliveryTarget(personality, woke.runtime, peer, env)
@@ -2330,7 +2359,7 @@ async function routeSendInner(
       const delivered = await deliverWarm(live.value, envelope, peer.cwd, {}, env)
       if (!delivered.ok) return delivered
       noteTopic(deps, live.value.address, topic)
-      noteInflight(deps, live.value, peer.cwd, { ...inflightInfo, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId,
+      noteInflight(deps, live.value, peer.cwd, { ...inflightInfo, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId, opencodeInput: delivered.value?.opencodeInput,
         pendingDeliveryId: delivered.value?.acceptance === 'pending' ? delivered.value.deliveryId : undefined }, env)
       return ok({
         ok: true,
@@ -2341,7 +2370,7 @@ async function routeSendInner(
       })
     }
     // The envelope was delivered as the boot first-message during wake.
-    noteInflight(deps, live.value, peer.cwd, { ...inflightInfo, nativeWindowStartMs, nativeDeliveryId: woke.deliveryId,
+    noteInflight(deps, live.value, peer.cwd, { ...inflightInfo, nativeWindowStartMs, nativeDeliveryId: woke.deliveryId, opencodeInput: woke.opencodeInput,
       pendingDeliveryId: woke.acceptance === 'pending' ? woke.deliveryId : undefined }, env)
     return ok({
       ok: true,

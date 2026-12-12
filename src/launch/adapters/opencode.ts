@@ -172,9 +172,15 @@ export const opencodeAdapter: RuntimeAdapter = {
     }
   },
 
-  async deliver(target, text, env) {
-    const r = await opencodeControl(controlSocket(target.personality, env), { op: 'deliver', text })
-    return r.ok ? { ok: true, messageID: r.messageID } : { ok: false, error: r.error ?? 'deliver failed' }
+  async deliver(target, text, env, input) {
+    const r = await opencodeControl(controlSocket(target.personality, env), { op: 'deliver', text, input })
+    if (!r.ok) return { ok: false, error: r.error ?? 'deliver failed' }
+    const ref = r.launchID && r.sessionID && r.messageID
+      ? { launchID: r.launchID, sessionID: r.sessionID, messageID: r.messageID } : undefined
+    if (input && (!ref || input.messageID !== ref.messageID || input.sessionID !== ref.sessionID || input.launchID !== ref.launchID))
+      return { ok: false, error: 'wrong OpenCode native acceptance' }
+    // Old, already-hosted plugin generations can still accept ordinary IAP.
+    return { ok: true, messageID: r.messageID, opencodeInput: ref }
   },
 
   async control(target, command, env) {

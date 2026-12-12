@@ -27,6 +27,7 @@ const port = 34000 + Math.floor(Math.random() * 3000)
 const env: NodeJS.ProcessEnv = {
   PATH: process.env.PATH,
   HOME: home,
+  IAPEER_TEST_SANDBOX: '1',
   IAPEER_ROOT: join(root, 'iapeer'),
   IAPEER_PORT: String(port),
   IAPEER_OPENCODE_BIN: bin,
@@ -40,13 +41,13 @@ const env: NodeJS.ProcessEnv = {
   OPENCODE_DISABLE_MODELS_FETCH: 'true',
   HOMEBREW_NO_AUTO_UPDATE: '1',
 }
-for (const k of Object.keys(process.env)) delete process.env[k]
-Object.assign(process.env, env)
 
 const { startConfiguredDaemon } = await import('../src/daemon/main.ts')
 const { initPeer } = await import('../src/init/index.ts')
 const { setApprovalMode } = await import('../src/approval/install.ts')
 const { wakeOrSpawn } = await import('../src/lifecycle/index.ts')
+const { fenceHost } = await import('../src/supervisor/reload.ts')
+const { hostRunDir, hostSessionToken } = await import('../src/launch/ptyHost.ts')
 const { opencodePaths } = await import('../src/opencode/config.ts')
 const { opencodeAdapter } = await import('../src/launch/adapters/opencode.ts')
 const { killPtyHost, resubmitHosted } = await import('../src/launch/ptyHost.ts')
@@ -109,7 +110,7 @@ async function ask(tag: string) {
 let daemon: Awaited<ReturnType<typeof startConfiguredDaemon>> | undefined
 let code = 1
 try {
-  daemon = await startConfiguredDaemon({ port, socketPath: join(root, 'router.sock'), env })
+  daemon = await startConfiguredDaemon({ port, socketPath: join(root, 'router.sock'), discovery: false, env })
   const cwd = join(root, personality)
   mkdirSync(cwd, { recursive: true })
   await initPeer({ cwd, runtime: 'opencode', personality, description: 'gated probe', intelligence: 'artificial', env })
@@ -134,6 +135,15 @@ try {
     const { card, seq } = await ask('allowed')
     check('card: runtime opencode, tool bash, summary names the command', card.runtime === 'opencode' && card.tool === 'bash' && /echo allowed/.test(card.summary ?? card.content), { runtime: card.runtime, tool: card.tool, summary: card.summary })
     check('nothing ran before the decision', !existsSync(marker('allowed')))
+    const before = hostSessionToken(identity, env)
+    for (const withMessage of [false, true]) {
+      const lease = await fenceHost(hostRunDir(env), identity, true, withMessage)
+      try {
+        check(`pending native approval blocks ${withMessage ? '--message' : '--on-next-input'}`,
+          !!before && !lease.ready.ok && hostSessionToken(identity, env) === before &&
+          (await pending()).some(a => a.id === card.id), lease.ready)
+      } finally { lease.close() }
+    }
     await decide(card.id, 'approve')
     await until('allowed command ran', () => existsSync(marker('allowed')), 15000)
     check('allow → command ran, native reply once', !!replied('once', seq))

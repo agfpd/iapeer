@@ -104,9 +104,9 @@ export function selectFailoverRuntime(cfg: Config, peer: PeerRecord, explicit?: 
   return err(`peer "${peer.personality}" has no available agent runtime (stopped or provider refusal); message NOT delivered`)
 }
 export function recordFailoverTask(cfg: Config, note: InflightNote): void {
-  if (!note.failoverEligible) return
+  if (!note.failoverEligible || note.neverReplay) return
   const ts = note.acceptedAtMs ?? Date.now()
-  const id = createHash('sha256').update(JSON.stringify([note.identity, note.sessionToken, ts, note.rendered])).digest('hex')
+  const id = createHash('sha256').update(JSON.stringify([note.identity, note.sessionToken, ts, note.rendered, ...(note.opencodeInput ? [note.opencodeInput.messageID] : [])])).digest('hex')
   const path = join(taskDir(cfg), `${id}.json`)
   if (!existsSync(path)) saveFailoverTask(cfg, { ...note, id, ts, state: 'watching' })
 }

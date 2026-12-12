@@ -12,6 +12,7 @@
 // before any wake or reap. wakeOrSpawn refuses a launchd peer; superviseTick and
 // sweepZombies skip it. Only daemon-owned (no-plist) peers are managed here.
 
+import type { OpencodeInputRef } from '../opencode/control.ts'
 import { limitHoldActive, readLimitPark, listLimitParks } from './limitpark.ts'
 import { readContinuity, saveContinuity } from './continuityStore.ts'
 import { noteHostingGeneration, noteWorkOrigin } from './workOrigin.ts'
@@ -53,7 +54,7 @@ import {
   type LaunchSpec,
 } from '../launch/index.ts'
 import { composeSystemPrompt, gatherPromptInput } from '../launch/composeSystemPrompt.ts'
-import { clearHostReady, hostRunDir, hostSessionAlive, hostSessionReady, hostSessionToken, hostStartedMs, killPtyHost, listHostedPeers } from '../launch/ptyHost.ts'
+import { clearHostReady, hostRunDir, hostSessionAlive, hostSessionReady, hostSessionToken, hostStartedMs, killPtyHost, listHostedPeers, markHostReady } from '../launch/ptyHost.ts'
 import { sessionAlive as hostDaemonAlive } from '../supervisor/client.ts'
 import { appendLifecycleEvent, superviseLogVerbose } from './eventlog.ts'
 import { fenceHost } from '../supervisor/reload.ts'
@@ -196,6 +197,20 @@ function writeSessionState(cfg: LifecycleConfig, state: SessionState, env: NodeJ
   } catch {
     /* best-effort — supervision degrades to liveness scan, never blocks a wake */
   }
+}
+
+/** Restore readiness after a durable OpenCode first-input checkpoint survived
+ * the submitting process. Caller holds the wake lock and has checked native
+ * acceptance for this generation. Never adopt a dead, stopped or replaced host. */
+export function adoptOpenCodeContinuity(cfg: LifecycleConfig, env: NodeJS.ProcessEnv,
+  state: SessionState, hosting: string, topic?: string): void {
+  if (state.runtime !== 'opencode' || isStopped(cfg, state.identity) || isLaunchdManaged(state.personality, env) ||
+      !hostSessionAlive(state.identity, env) || hostSessionToken(state.identity, env) !== hosting) return
+  markHostReady(state.identity, env, hosting)
+  writeSessionState(cfg, state, env)
+  resetTopics(cfg, state.identity)
+  if (topic) addTopic(cfg, state.identity, topic)
+  setLastDelivered(cfg, state.identity)
 }
 
 /** Drop the supervise session-state. Exported for the STOP verb: a deliberate stop
@@ -1001,6 +1016,7 @@ export interface WakeArgs {
   workInput?: boolean
   continuityId?: string
   beforeFirstInput?: () => void
+  beforeOpencodeInput?: (input: OpencodeInputRef) => void
   confirmFirstInput?: () => boolean
   /** Autonomous core events must not execute the peer's operator-facing launch-seed. */
   suppressInitialPrompt?: boolean
@@ -1028,6 +1044,9 @@ export interface WakeArgs {
 }
 
 export interface WakeResult {
+  opencodeInput?: OpencodeInputRef
+  inputUncertain?: true
+  inputHosting?: string
   status: 'READY' | 'FAILED'
   woke: boolean
   runtime?: Runtime
@@ -1155,7 +1174,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
     const transition = readContinuity(cfg, identity)
     const reserved = transition?.phase === 'parked' && (args.workInput || args.restart)
     const continuing = transition?.phase === 'ready' && args.continuityId === transition.id
-    if (transition?.phase === 'closing' || (transition?.phase === 'parked' && !reserved) ||
+    if (transition?.phase === 'closing' || (runtime === 'opencode' && !args.restart && ['sending', 'uncertain'].includes(transition?.phase ?? '')) || (transition?.phase === 'parked' && !reserved) ||
         (transition?.phase === 'ready' && !continuing) || (transition?.phase === 'blocked' && !args.restart)) {
       return { status: 'FAILED', woke: false, runtime, reason: 'session reserved for explicit continuity' }
     }
@@ -1263,10 +1282,11 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       f => consumeOnUp.push(f),
       args.continueWork,
     )
-    const applyConsumed = (): void => {
-      if (reserved && transition) {
+    let parkSubmission: ReturnType<typeof readContinuity>
+    const applyConsumed = (holdPark = false): void => {
+      if (reserved && transition && !holdPark) {
         try {
-          saveContinuity(cfg, { ...transition, phase: 'delivered' })
+          saveContinuity(cfg, { ...(parkSubmission ?? transition), phase: 'delivered', parkedFirstText: undefined, parkedFirstTopic: undefined })
           clearIdleReaped(cfg, identity)
           clearFreshNext(cfg, identity)
           appendLifecycleEvent(cfg.eventLogDir, { ev: 'session-continuity', source: 'self-fresh', identity,
@@ -1352,6 +1372,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       exitLogDir: cfg.eventLogDir,
       pluginTrustConfigPath: join(cfg.stateDir, 'codex-plugin-trust.json'),
       beforeFirstInput: args.beforeFirstInput,
+      beforeOpencodeInput: args.beforeOpencodeInput,
       confirmFirstInput: args.confirmFirstInput,
       env,
     }
@@ -1372,6 +1393,14 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
     // differs from the baseline and is applied at the next turn boundary (capability/surfaces.ts).
     let surfaces: string | undefined
     try { surfaces = surfaceFingerprint(runtime, cwd, args.personality, env) } catch { /* no baseline → adopted on the next tick */ }
+    if (runtime === 'opencode' && reserved && transition && !args.restart && firstMessage.trim()) {
+      launchCfg.beforeOpencodeInput = input => {
+        const next = { ...transition, phase: 'sending' as const, newHosting: hostSessionToken(identity, env) ?? undefined,
+          submittedAt: Date.now(), opencodeInput: input, parkedFirstText: firstMessage, parkedFirstTopic: args.topic }
+        saveContinuity(cfg, next)
+        parkSubmission = next
+      }
+    }
     const result = await launch(spec, adapter, firstMessage, launchCfg)
     if (reloadResumeRef && isStopped(cfg, identity) && !isLaunchdManaged(args.personality, env)) {
       killPtyHost(identity, env, { reason: 'stop-during-capability-reload' }, cfg.supervisorRunDir ?? hostRunDir(env))
@@ -1404,7 +1433,9 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       // must still hear FAILED; we only make the live remnant supervised. Best-effort: a write
       // hiccup must not mask the original FAILED reason.
       if (sessionAlive(sock, identity, env)) {
-        applyConsumed() // a live remnant IS this bring-up's session — its markers are spent
+        // A failed OpenCode park boot before its native checkpoint has not
+        // consumed the reservation. Its unready remnant must not accept input.
+        applyConsumed(runtime === 'opencode' && !!reserved && !args.restart)
         try {
           writeSessionState(cfg, { identity, runtime, personality: args.personality, cwd, wokeAt: Date.now() }, env)
         } catch { /* keep the original FAILED reason — enroll is best-effort */ }
@@ -1419,7 +1450,13 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       }
       return { status: 'FAILED', woke: false, runtime, reason: result.reason }
     }
-    applyConsumed()
+    const parkUnknown = !!parkSubmission && !!result.inputUncertain
+    if (parkUnknown) {
+      // The exact native ref already resides durably in sending. Uncertain is
+      // still owned by reconciliation, never another boot/submit.
+      try { saveContinuity(cfg, { ...parkSubmission!, phase: 'uncertain' }) } catch { /* sending remains durable */ }
+    }
+    applyConsumed(parkUnknown)
     completeReloads(cfg, capabilitySnapshot)
     if (surfaces) {
       try { writeSurfaceBaseline(cfg, identity, surfaces) } catch (e) {
@@ -1451,6 +1488,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
     addTopic(cfg, identity, args.topic?.trim() ?? '')
     trimDeaths(cfg, identity, cfg.crashLoopWindowSecs, Date.now())
     return { status: 'READY', woke: true, runtime, process_address: identity, taskDelivered: true,
+      opencodeInput: result.opencodeInput, inputUncertain: result.inputUncertain, inputHosting: parkSubmission?.newHosting,
       ...(result.deliveryId ? { acceptance: result.acceptance, deliveryId: result.deliveryId } : {}) }
   }
 

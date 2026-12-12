@@ -10,11 +10,13 @@
 // the normal route, or notifies the sender when that fails.
 //
 // Files under cfg.stateDir: `<identity>.inflight.jsonl` (append) and `<identity>.orphans.jsonl`.
+import type { OpencodeInputRef } from '../opencode/control.ts'
 import { appendFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 
 export interface InflightEntry {
+  opencodeInput?: OpencodeInputRef
   /** Exact native submission receipt (even when it was not pending). */
   nativeDeliveryId?: string
   /** Lower bound from the actual presentation gate, not the sender's wire timestamp. */
@@ -104,8 +106,10 @@ export function readInflight(stateDir: string, identity: string): InflightEntry[
 }
 
 /** A durable failover claim takes custody before retiring the old hosting. */
-export function settleFailoverInflight(stateDir: string, note: { identity: string; sessionToken: string | null; rendered: string }): void {
-  const match = (e: InflightEntry) => e.sessionToken === note.sessionToken && e.rendered === note.rendered
+export function settleFailoverInflight(stateDir: string, note: { identity: string; sessionToken: string | null; rendered: string; opencodeInput?: OpencodeInputRef }): void {
+  const match = (e: InflightEntry) => e.sessionToken === note.sessionToken && (note.opencodeInput
+    ? e.opencodeInput?.messageID === note.opencodeInput.messageID && e.opencodeInput.launchID === note.opencodeInput.launchID
+    : e.rendered === note.rendered)
   for (const path of [inflightPath(stateDir, note.identity), orphansPath(stateDir, note.identity), interruptedPath(stateDir, note.identity)]) {
     writeJsonl(path, readJsonl(path).filter(e => !match(e)))
   }
@@ -171,7 +175,7 @@ export function sweepInflight(stateDir: string, identity: string, deps: Inflight
       if (status === 'failed' || status === 'rejected') continue // reconciler owns fallback
       if (status !== 'delivered') { keep.push(e); continue }
     }
-    if (finished.has(e.id) || e.ts < (finishedUpTo.get(sessionKey(e)) ?? -Infinity)) continue
+    if (finished.has(e.id) || (!e.opencodeInput && e.ts < (finishedUpTo.get(sessionKey(e)) ?? -Infinity))) continue
     const done = safe(deps.processed, e, false)
     if (done) {
       // Answered but its turn did not finish: live → still working; gone → INTERRUPTED (side effects
