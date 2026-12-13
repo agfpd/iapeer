@@ -1,5 +1,6 @@
 // Durable custody for an input that may already have crossed the native submit boundary.
 // This store is deliberately NOT a retry queue: no consumer is allowed to paste its payload.
+import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -13,6 +14,7 @@ export interface AcceptanceResolution {
   at: number
 }
 export interface AcceptanceRecord {
+  deliveryOrigin?: DeliveryOrigin
   id: string
   identity: string
   token: string

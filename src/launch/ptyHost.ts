@@ -10,6 +10,7 @@
 //   - the deliver client is a pure-protocol leaf (no @xterm);
 //   - sessionAlive comes from client.ts (no @xterm);
 //   - readiness reuses paneLogViewport, whose @xterm import is dynamic and only loads flag-on.
+import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { deliverToHost, sendControlToHost, type DeliverResult } from '../supervisor/deliver.ts'
@@ -195,6 +196,7 @@ export async function startPtyHost(b: {
   paneLogPath: string
   exitLogPath?: string
   invocation: LaunchInvocation
+  notifierOriginHost?: true
   /** Injected env — the run-dir (serve-spec + detached spawn) resolves from THIS, so a sandboxed
    *  launch never writes serve secrets to / spawns a process against the real ~/.iapeer. */
   env?: NodeJS.ProcessEnv
@@ -207,6 +209,7 @@ export async function startPtyHost(b: {
       runDir: hostRunDir(b.env),
       serve: {
         argv: b.invocation.argv,
+        notifierOriginHost: b.notifierOriginHost,
         env: b.invocation.env as Record<string, string>,
         cwd: b.cwd,
         paneLogPath: b.paneLogPath,
@@ -293,9 +296,9 @@ export async function waitHostReady(
 }
 
 /** Deliver the first/next message to the hosted session over its supervisor socket. */
-export function deliverHosted(identity: string, message: string, env: NodeJS.ProcessEnv = process.env): Promise<DeliverResult> {
+export function deliverHosted(identity: string, message: string, env: NodeJS.ProcessEnv = process.env, deliveryOrigin?: DeliveryOrigin): Promise<DeliverResult> {
   if (identity.startsWith('codex-')) {
-    return import('./codexDelivery.ts').then(m => m.deliverCodexToHost(hostRunDir(env), identity, message, env))
+    return import('./codexDelivery.ts').then(m => m.deliverCodexToHost(hostRunDir(env), identity, message, env, deliveryOrigin))
   }
   return deliverToHost(hostRunDir(env), identity, message)
 }

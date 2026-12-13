@@ -10,6 +10,7 @@
 // bridge off launchd. Only foundation-owned peers (warm no-plist, or our own
 // sentinel-marked always-on plist) are stop/start-able.
 
+import { deliveryOriginFields, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { spawnSync } from 'child_process'
 import { existsSync, readFileSync, renameSync, rmSync } from 'fs'
 import { fileURLToPath } from 'url'
@@ -1684,6 +1685,7 @@ export async function renamePeerCli(
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface SendOptions extends CliEnvOptions {
+  deliveryOrigin?: DeliveryOrigin
   /** Sender identity `<runtime>-<personality>`; default = the cwd peer's identity. */
   from: string
   target: string
@@ -1739,6 +1741,7 @@ export async function sendMessage(
       noteDelivered: identity => setLastDelivered(cfg, identity),
       noteInflight: makeNoteInflight(cfg),
       originGuardBypass: opts.originGuardBypass,
+      deliveryOrigin: opts.deliveryOrigin,
     },
   )
   // delivery.log sink — CLI-path parity (observability gap: enqueues routed
@@ -1765,6 +1768,7 @@ export async function sendMessage(
     len: opts.message.length,
     att: opts.attachments?.length || undefined,
     topic: opts.topic,
+    ...deliveryOriginFields(opts.deliveryOrigin),
     og: opts.og, // held-send id (confirm-send) — correlates with the origin-hold refusal
     err: result.ok ? undefined : result.error.message,
   })
@@ -2920,7 +2924,7 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         const r = resolveAcceptance(runDir, id, { outcome: outcome as 'delivered' | 'failed' | 'dismissed',
           reason: flags.reason, actor: env.PEER_IDENTITY ?? env.USER ?? 'operator', at: Date.now() })
         const { appendDeliveryEvent } = await import('../daemon/deliverylog.ts')
-        appendDeliveryEvent(loadLifecycleConfig(env).eventLogDir, { ev: 'delivery-resolution', id, to: r.identity, outcome, actor: r.resolution!.actor, reason: r.resolution!.reason })
+        appendDeliveryEvent(loadLifecycleConfig(env).eventLogDir, { ev: 'delivery-resolution', id, to: r.identity, outcome, actor: r.resolution!.actor, reason: r.resolution!.reason, ...deliveryOriginFields(r.deliveryOrigin) })
         out(JSON.stringify({ deliveryId: id, status: r.status, resolution: r.resolution }) + '\n')
         return 0
       }
@@ -2945,9 +2949,14 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
           if (rest[i] === '--attachment' && rest[i + 1] !== undefined) attachments.push(rest[++i])
           else if (rest[i].startsWith('--attachment=')) attachments.push(rest[i].slice('--attachment='.length))
         }
+        const from = typeof flags.from === 'string' ? flags.from : defaultFromIdentity(env)
+        const deliveryOrigin = env.IAPEER_NOTIFIER_ORIGIN_FD === '3' && flags.from === undefined
+          ? await (await import('./notifierOrigin.ts')).readNotifierDeliveryOrigin(env, hostRunDir(env), from)
+          : undefined
         const r = await sendMessage({
           target: positionals[0],
-          from: typeof flags.from === 'string' ? flags.from : defaultFromIdentity(env),
+          from,
+          deliveryOrigin,
           message,
           runtime: typeof flags.runtime === 'string' ? flags.runtime : undefined,
           topic: typeof flags.topic === 'string' ? flags.topic : undefined,

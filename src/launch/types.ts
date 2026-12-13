@@ -13,6 +13,7 @@
 // This interface is FROZEN here (single author) so the per-runtime adapters can
 // be implemented independently against a known contract.
 
+import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import type { Intelligence, Runtime } from '../core/constants.ts'
 import type { ApprovalMode } from '../identity/index.ts'
 import type { PublicPeerSummary } from '../registry/index.ts'
@@ -454,6 +455,7 @@ export interface PreparedLaunch {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface LaunchConfig extends LaunchAdapterConfig {
+  deliveryOrigin?: DeliveryOrigin
   pluginTrustConfigPath?: string
   sockDir: string
   bootDeadlineSecs: number

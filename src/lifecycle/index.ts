@@ -12,6 +12,7 @@
 // before any wake or reap. wakeOrSpawn refuses a launchd peer; superviseTick and
 // sweepZombies skip it. Only daemon-owned (no-plist) peers are managed here.
 
+import { deliveryOriginFields, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { limitHoldActive, readLimitPark, listLimitParks } from './limitpark.ts'
 import { noteHostingGeneration, noteWorkOrigin } from './workOrigin.ts'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
@@ -997,6 +998,7 @@ export function composeFirstMessage(cwd: string, task: string, fresh: boolean, s
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface WakeArgs {
+  deliveryOrigin?: DeliveryOrigin
   /** Autonomous core events must not execute the peer's operator-facing launch-seed. */
   suppressInitialPrompt?: boolean
   personality: string
@@ -1327,6 +1329,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       // status/signal the daemon's post-factum reaped-gone could never recover.
       exitLogDir: cfg.eventLogDir,
       pluginTrustConfigPath: join(cfg.stateDir, 'codex-plugin-trust.json'),
+      deliveryOrigin: args.deliveryOrigin,
       env,
     }
     // C2 — initial_prompt (launch-seed): on a FRESH wake, seed the first turn with
@@ -2052,12 +2055,12 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
   // Durable drain trace: which item, how deep the queue.
   appendLifecycleEvent(
     cfg.eventLogDir,
-    { ev: 'ephemeral-drain', identity, seq: item.seq, runtime: deliveryRuntime, fifoAtMs: item.fifoAtMs, fifoOrderNs: item.fifoOrderNs, depth: ephemeralQueueDepth(cfg, identity) },
+    { ev: 'ephemeral-drain', identity, seq: item.seq, runtime: deliveryRuntime, fifoAtMs: item.fifoAtMs, fifoOrderNs: item.fifoOrderNs, depth: ephemeralQueueDepth(cfg, identity), ...deliveryOriginFields(item.deliveryOrigin) },
     { env },
   )
   const wake = deps.wakeFn ?? wakeOrSpawn
   const acceptedAtMs = Date.now()
-  const result = await wake({ personality, runtime: deliveryRuntime, topic: item.topic, task: item.task, ...(item.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) }, { cfg, env })
+  const result = await wake({ personality, runtime: deliveryRuntime, topic: item.topic, task: item.task, deliveryOrigin: item.deliveryOrigin, ...(item.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) }, { cfg, env })
   // Remove ONLY when THIS wake actually delivered the task. On the live-session fast
   // path (READY, taskDelivered:false) a CONCURRENT wake delivered ITS OWN task — ours
   // was NOT delivered. Deleting it here would silently drop a queued task (the loss the
@@ -2071,7 +2074,7 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
       const peer = findPeer(readPeersIndex({ env }), personality)
       const actual = buildProcessAddress(deliveryRuntime, personality)
       if (peer) {
-        const note = { identity: actual, personality, runtime: deliveryRuntime, cwd: peer.cwd, fifoOrderNs: item.fifoOrderNs,
+        const note = { deliveryOrigin: item.deliveryOrigin, identity: actual, personality, runtime: deliveryRuntime, cwd: peer.cwd, fifoOrderNs: item.fifoOrderNs,
           sessionToken: hostSessionToken(actual, env), ts: acceptedAtMs, acceptedAtMs, sentAt: from.sentAt ?? new Date(acceptedAtMs).toISOString(),
           caller: { personality: from.fromPersonality, runtime: from.fromRuntime },
           message: item.failoverTaskId ? from.message.replace(new RegExp(`\\n\\[iapeer taskId=${item.failoverTaskId}\\]$`), '') : from.message,

@@ -121,3 +121,48 @@ This model keeps a stream of one-off tasks orderly: one worker per task, with no
 ## Replying to a human: the origin guard
 
 An agent's reply to a human must land in the channel the human wrote from. The router enforces this mechanically: while the human's latest message to that agent is unanswered, a send targeting a *different* channel is held for a one-command confirmation (`iapeer confirm-send <id>`) instead of being delivered. Same-channel replies and initiative pass with no friction. The full contract — the armed-pair model, TTLs, `confirm-send` — is [18 — Origin guard](18-origin-guard.md).
+
+## Internal notifier attribution
+
+Trusted delivery origin is a diagnostic on the local, in-process CLI path.
+It never participates in addressing, admission to delivery, deduplication,
+acceptance, fallback, or replay. It is not accepted from public CLI flags,
+MCP/Fleet input, trigger configuration, the message body, or its topic.
+
+A new foundation-owned notifier hosting gets a random per-host capability
+from its supervisor. Only its digest is saved alongside the current runtime
+and supervisor process identities in the supervisor run directory. The
+notifier must not pass the capability or descriptor to trigger/check children.
+On a marked send it passes one bounded version-1 JSON frame on the per-child
+FD 3 (EOF, at most 1024 UTF-8 bytes) with `version`, `origin`,
+`correlationId`, and `proof`. The latter is the per-host capability and is
+never put in an envelope, receipt, or log. `IAPEER_NOTIFIER_ORIGIN_FD=3`
+opts in to the private path but is not evidence. The CLI verifies the pipe,
+actual parent executable and birth token, live supervisor generation, and
+capability. This additional proof is needed because an ordinary watch script
+can `exec` a CLI and preserve the notifier parent PID. This is not a security
+boundary against arbitrary code running as the same host user, which can
+inspect or modify owner processes and state.
+
+Only these classes are valid: `notifier.lost_digest` (every relay of a
+LostReporter digest), `notifier.trigger_forward` (watcher primary), and
+`notifier.trigger_fallback` (user trigger fallback). Ordinary fire, alert,
+reply, and separately generated notices remain unmarked. Any missing, stale
+or invalid proof falls back to **the same single ordinary submit** without
+metadata. An old runtime or supervisor simply continues making ordinary
+deliveries until the next supervised launch with both sides updated. No
+HTTP daemon is required to attribute a submit.
+
+Attributed delivery outcomes add top-level logfmt fields `origin`,
+`correlationId` and `deliveryId`. The notifier chooses one UUID for the
+logical signal or digest; the core owns a separate ID for the original
+submit. Subsequent custody/acceptance/resolution logs keep that original
+`deliveryId` and preserve existing native receipt `id` and status fields.
+A new native receipt created during internal redispatch may have a different
+native `id`; it does not change the original trace ID. Independent notifier
+submissions, including a fallback link, have separate delivery IDs.
+Notification summaries are not attributed; when necessary the interruption
+log emits one outcome per delivery so a monitor can distinguish mixed
+origins without hiding primary failures. Only the monitor's generation of
+a new alert may exclude `notifier.lost_digest`; log and receipt retention
+are unchanged.

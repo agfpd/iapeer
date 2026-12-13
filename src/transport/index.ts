@@ -13,6 +13,7 @@
 // runtime's adapter.deliveryMarkers. The poll/re-press logic is untouched; only the
 // marker SOURCE moved, so the timing behaviour is identical.
 
+import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
@@ -326,6 +327,7 @@ function launchdReviveGraceMs(): number {
  *  message-specific transcript confirm; tests inject a fake host-deliver + a synthetic landed-confirm,
  *  so the deliver path is covered with no live daemon. Omitting all fields = pure production. */
 export interface WarmDeliverSeam {
+  deliveryOrigin?: DeliveryOrigin
   /** Deliver to the hosted session over its socket. Default: the real `deliverHosted` (Ф0a leaf). */
   deliverHosted?: (identity: string, envelope: string) => Promise<DeliverResult>
   /** MESSAGE-SPECIFIC landed-confirm: did a NEW transcript/session-jsonl record CARRYING this envelope
@@ -445,7 +447,7 @@ async function deliverViaHost(
   const usesBaseline = adapter.kind !== 'router' && adapter.deliveryConfirm !== 'socket-ack' && adapter.deliveryConfirm !== 'host-receipt'
   const baseline = cwd && usesBaseline ? compactDoneBaseline(target.runtime, cwd, { env }) : null
   // Б7 — the default deliverHosted resolves the supervisor run-dir from env (sandboxed under a test root).
-  const send = seam.deliverHosted ?? ((identity: string, msg: string) => deliverHosted(identity, msg, env))
+  const send = seam.deliverHosted ?? ((identity: string, msg: string) => deliverHosted(identity, msg, env, seam.deliveryOrigin))
   const sent = await send(target.address, envelope)
   if (!sent.ok) {
     return err(
@@ -1153,6 +1155,7 @@ export function deliveryLanded(probe: ProcessedProbe, env: NodeJS.ProcessEnv = p
 
 /** One confirmed delivery to an AGENT endpoint, as transport reports it to the inflight ledger. */
 export interface InflightNote {
+  deliveryOrigin?: DeliveryOrigin
   fifoOrderNs?: string
   failoverEligible?: true
   failoverVisited?: string[]
@@ -1475,6 +1478,7 @@ export interface RouteResult {
 // lifecycle; the daemon wires lifecycle.wakeOrSpawn as this contract — §2). H4
 // (don't wake launchd peers) and the wake-runtime choice live inside the impl.
 export interface WakeRequest {
+  deliveryOrigin?: DeliveryOrigin
   personality: string
   runtime?: string
   topic?: string
@@ -1518,6 +1522,7 @@ export interface EphemeralRouteDeps {
    *  worker's own reply, not this transport ack). */
   deliver: (args: {
     failoverQueueOrderNs?: string
+    deliveryOrigin?: DeliveryOrigin
     failoverQueueAtMs?: number
     failoverEligible?: true
     failoverTaskId?: string
@@ -1573,6 +1578,8 @@ export interface ComposerQueueRouteDeps {
 type AgentRuntimeSelection = { runtime?: string; eligible: boolean; guard?: () => boolean }
 
 export interface RouteDeps {
+  /** Internal, already authenticated at the CLI ingress or retained in custody. */
+  deliveryOrigin?: DeliveryOrigin
   /** cfg-bound provider selector. Does not treat timeouts as provider failures. */
   selectAgentRuntime?: (peer: PeerRecord, runtime: string | undefined, caller: ResolvedCaller) => Result<AgentRuntimeSelection> | Promise<Result<AgentRuntimeSelection>>
   /** Internal transfer preserves automatic routing provenance without exposing a tool flag. */
@@ -1653,7 +1660,7 @@ function noteTopic(deps: RouteDeps, identity: string, topic: string | undefined)
   }
 }
 
-type InflightInfo = { failoverEligible?: true; failoverVisited?: string[]; failoverTaskId?: string; pendingDeliveryId?: string; coreNotice?: boolean; acceptedAtMs?: number; sentAt: string; caller: ResolvedCaller; message: string; topic?: string; attachments?: string[]; envelope: string; unconfirmed?: boolean; explicitRuntime?: true }
+type InflightInfo = { deliveryOrigin?: DeliveryOrigin; failoverEligible?: true; failoverVisited?: string[]; failoverTaskId?: string; pendingDeliveryId?: string; coreNotice?: boolean; acceptedAtMs?: number; sentAt: string; caller: ResolvedCaller; message: string; topic?: string; attachments?: string[]; envelope: string; unconfirmed?: boolean; explicitRuntime?: true }
 
 /** Best-effort inflight record (OC07) — only for agent (tui) endpoints. */
 function noteInflight(
@@ -1667,6 +1674,7 @@ function noteInflight(
   try {
     if (getAdapter(target.runtime).kind !== 'tui') return
     deps.noteInflight({
+      deliveryOrigin: info.deliveryOrigin,
       ...(info.failoverEligible ? { failoverEligible: true as const } : {}),
       ...(info.failoverTaskId ? { failoverTaskId: info.failoverTaskId } : {}),
       ...(info.failoverEligible ? { failoverVisited: [...new Set([...(info.failoverVisited ?? []), target.runtime])] } : {}),
@@ -1723,7 +1731,8 @@ export interface ComposerDeliveryQueueOptions {
   sessionAlive?: (job: ComposerQueuedDelivery) => boolean
   /** Delivery sink. Production default is the HOST-AWARE deliverWarm (tmux target → deliverViaTmux
    *  verbatim, hosted target → the supervisor socket). May be async. */
-  deliver?: (target: DeliveryTarget, envelope: string, cwd?: string) => Result<WarmReceipt> | Promise<Result<WarmReceipt>>
+  deliver?: (target: DeliveryTarget, envelope: string, cwd?: string, origin?: DeliveryOrigin) => Result<WarmReceipt> | Promise<Result<WarmReceipt>>
+  noteOutcome?: (job: ComposerQueuedDelivery, error?: string) => void
   notifyFailed: (job: ComposerQueuedDelivery, reason: string) => void | Promise<void>
   noteLiveTopic?: (identity: string, topic: string) => void
   /** В7 — stamp a confirmed queued delivery (same seam as RouteDeps.noteDelivered). */
@@ -1803,12 +1812,16 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
   const hasHumanInput = opts.hasHumanInput ?? ((target: DeliveryTarget) => composerStillBusy(target, logDir))
   const sessionToken = opts.sessionToken ?? composerSessionToken
   const sessionAliveFn = opts.sessionAlive ?? queuedTargetStillSameSession
-  const deliver = opts.deliver ?? deliverWarm
+  const deliver = opts.deliver ?? ((target, envelope, cwd, origin) => deliverWarm(target, envelope, cwd, { deliveryOrigin: origin }, opts.env))
   const queues = new Map<string, ComposerQueuedDelivery[]>()
   const draining = new Set<string>()
   let closed = false
 
+  const noteOutcome = (job: ComposerQueuedDelivery, error?: string) => {
+    try { opts.noteOutcome?.(job, error) } catch { /* observability only */ }
+  }
   async function notifyFailed(job: ComposerQueuedDelivery, reason: string): Promise<void> {
+    noteOutcome(job, reason)
     try {
       await opts.notifyFailed(job, reason)
     } catch {
@@ -1871,7 +1884,7 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
       }
       let delivered: Result<WarmReceipt>
       try {
-        delivered = await deliver(job.target, job.envelope, job.peer.cwd)
+        delivered = await deliver(job.target, job.envelope, job.peer.cwd, job.inflight?.deliveryOrigin)
       } catch (e) {
         // deliverWarm normally returns a Result, but a defensive catch keeps drain from throwing (which,
         // with the В9 re-kick, could otherwise spin) — an unexpected throw is a delivery failure.
@@ -1881,6 +1894,7 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
       if (!delivered.ok) {
         await notifyFailed(job, `queued delivery to ${job.target.personality} (${job.target.runtime}) failed: ${delivered.error.message}`)
       } else {
+        noteOutcome(job)
         noteTopic({ noteLiveTopic: opts.noteLiveTopic }, job.target.address, job.topic)
         try {
           opts.noteDelivered?.(job.target.address) // В7 — floor the idle proxy for the queued delivery too
@@ -2163,7 +2177,7 @@ async function routeSendInner(
     message: failoverTaskId ? `${message}\n[iapeer taskId=${failoverTaskId}]` : message,
   })
   // OC07 — what the inflight ledger needs to redeliver this message if the receiving session dies first.
-  const inflightInfo = { coreNotice: deps.coreNotice, acceptedAtMs: Date.now(), sentAt, caller, message, topic, attachments: spooled.value.paths, envelope,
+  const inflightInfo = { deliveryOrigin: deps.deliveryOrigin, coreNotice: deps.coreNotice, acceptedAtMs: Date.now(), sentAt, caller, message, topic, attachments: spooled.value.paths, envelope,
     ...(failoverEligible ? { failoverEligible: true as const } : {}),
     ...(failoverTaskId ? { failoverTaskId } : {}),
     ...(deps.failoverVisited ? { failoverVisited: deps.failoverVisited } : {}),
@@ -2178,7 +2192,7 @@ async function routeSendInner(
   if (deps.ephemeral?.isEphemeral(peer.cwd)) {
     if (validateSelection && !validateSelection()) return staleSelection()
     if (caller.personality === peer.personality) return err('cannot send to self')
-    return deps.ephemeral.deliver({ peer, envelope, topic, runtime, sentAt,
+    return deps.ephemeral.deliver({ peer, envelope, topic, runtime, sentAt, deliveryOrigin: deps.deliveryOrigin,
       ...(deps.failoverRetry && deps.failoverQueueAtMs !== undefined ? { failoverQueueAtMs: deps.failoverQueueAtMs } : {}),
       ...(deps.failoverRetry && deps.failoverQueueOrderNs !== undefined ? { failoverQueueOrderNs: deps.failoverQueueOrderNs } : {}),
       ...(failoverEligible ? { failoverEligible: true as const, failoverTaskId, failoverVisited: deps.failoverVisited } : {}),
@@ -2207,7 +2221,7 @@ async function routeSendInner(
       target.value,
       envelope,
       peer.cwd,
-      deps.noteInflight ? { allowUnconfirmed: true, onUnconfirmed: () => (unconfirmed = true) } : {},
+      { deliveryOrigin: deps.deliveryOrigin, ...(deps.noteInflight ? { allowUnconfirmed: true, onUnconfirmed: () => (unconfirmed = true) } : {}) },
       env,
     )
     if (!delivered.ok) return delivered
@@ -2247,7 +2261,7 @@ async function routeSendInner(
       if (revived.value.address === caller.address) return err('cannot send to self')
       const reviveGuard = telegramSenderGuard(caller, revived.value.runtime, personality)
       if (!reviveGuard.ok) return reviveGuard
-      const delivered = await deliverWarm(revived.value, envelope, peer.cwd, {}, env)
+      const delivered = await deliverWarm(revived.value, envelope, peer.cwd, { deliveryOrigin: deps.deliveryOrigin }, env)
       if (delivered.ok) {
         noteTopic(deps, revived.value.address, topic)
         noteInflight(deps, revived.value, peer.cwd, { ...inflightInfo,
@@ -2267,7 +2281,7 @@ async function routeSendInner(
         `(restart window outlasted the grace?) — message NOT delivered; retry`,
     )
   }
-  const woke = await deps.wake({ personality, runtime, topic, task: envelope, ...(deps.wakeContinueWork ? { continueWork: true } : {}),
+  const woke = await deps.wake({ personality, runtime, topic, task: envelope, deliveryOrigin: deps.deliveryOrigin, ...(deps.wakeContinueWork ? { continueWork: true } : {}),
     ...(caller.runtime === 'core' ? { suppressInitialPrompt: true } : {}) })
   if (woke.status === 'FAILED') {
     // C1 — a durably STOPPED peer is a deliberate halt, not a transient miss:
@@ -2298,7 +2312,7 @@ async function routeSendInner(
     const queued = await deps.composerQueue?.tryEnqueue({ caller, peer, target: live.value, envelope, topic, sentAt, inflight: inflightInfo, validateSelection })
     if (queued) return queued
     if (validateSelection && !validateSelection()) return staleSelection()
-    const delivered = await deliverWarm(live.value, envelope, peer.cwd, {}, env)
+    const delivered = await deliverWarm(live.value, envelope, peer.cwd, { deliveryOrigin: deps.deliveryOrigin }, env)
     if (!delivered.ok) return delivered
     noteTopic(deps, live.value.address, topic)
     noteInflight(deps, live.value, peer.cwd, { ...inflightInfo,

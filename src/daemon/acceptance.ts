@@ -1,4 +1,5 @@
 // Reconcile an uncertain native submit. This module never sends input to the original receiver.
+import { deliveryOriginFields } from '../core/deliveryOrigin.ts'
 import { rmSync } from 'node:fs'
 import { listAcceptance, readAcceptance, writeAcceptance, acceptancePath, readResolutionNotice, writeResolutionNotice, type AcceptanceRecord } from '../launch/acceptanceStore.ts'
 import { codexReceiptBaseline } from '../launch/codexDelivery.ts'
@@ -75,7 +76,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       writeResolutionNotice(opts.runDir, r.id, { status: 'sending', at: now })
       try {
         const result = await send(systemCaller(), { personality: from.fromPersonality, runtime: from.fromRuntime,
-          topic: 'delivery-acceptance', ...noticePayload(r, opts.runDir) }, { ...opts.routeDeps, env: opts.env, coreNotice: true })
+          topic: 'delivery-acceptance', ...noticePayload(r, opts.runDir) }, { ...opts.routeDeps, env: opts.env, deliveryOrigin: undefined, coreNotice: true })
         writeResolutionNotice(opts.runDir, r.id, result.ok ? { status: 'sent', at: now } : undefined)
       } catch { /* keep the ambiguous claim; the owner board exposes it next tick */ }
       continue
@@ -91,7 +92,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       if (isAlive(r.writerPid, r.writerToken)) continue // preparation may still enter send
       r.status = 'failed'; r.managed = true; r.reason = 'writer died before paste boundary'
       r.updatedAt = now; writeAcceptance(opts.runDir, r)
-      appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status })
+      appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status, ...deliveryOriginFields(r.deliveryOrigin) })
     }
     if (!['delivered', 'failed'].includes(r.status)) {
       const receipt = runtime === 'claude' ? {
@@ -119,7 +120,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       if (r.status !== previous) {
         r.callerNotice = undefined; r.operatorNotice = undefined; r.lastAlertAt = undefined
         r.updatedAt = now; writeAcceptance(opts.runDir, r)
-        appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status })
+        appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status, ...deliveryOriginFields(r.deliveryOrigin) })
       } else if (r.deadSince !== previousDeadSince) writeAcceptance(opts.runDir, r)
     }
     if (r.status === 'pending') continue
@@ -145,7 +146,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       r[slot] = 'sending'; writeAcceptance(opts.runDir, r)
       try {
         const result = await send(systemCaller(), { personality: target.peer, runtime: target.runtime,
-          topic: 'delivery-acceptance', ...noticePayload(r, opts.runDir) }, { ...opts.routeDeps, env: opts.env, coreNotice: true })
+          topic: 'delivery-acceptance', ...noticePayload(r, opts.runDir) }, { ...opts.routeDeps, env: opts.env, deliveryOrigin: undefined, coreNotice: true })
         if (result.ok) r[slot] = 'sent'
         else r[slot] = undefined // refusal before durable custody: retry notification, not receiver input
       } catch { /* ambiguous send: keep sending claim, board exposes it next tick */ }

@@ -15,6 +15,7 @@
 // action (`--install-plist`); it writes the file but does NOT load it — a live
 // `launchctl bootstrap` stays a deliberate operator step.
 
+import { deliveryOriginFields } from '../core/deliveryOrigin.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
@@ -152,7 +153,7 @@ const DAEMON_MAIN_PATH = fileURLToPath(import.meta.url)
 export function makeWakeFn(cfg: LifecycleConfig, env: NodeJS.ProcessEnv): WakeFn {
   return (req: WakeRequest): Promise<WakeOutcome> =>
     wakeOrSpawn(
-      { personality: req.personality, runtime: req.runtime, topic: req.topic, task: req.task, ...(req.continueWork ? { continueWork: true } : {}), ...(req.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) },
+      { personality: req.personality, runtime: req.runtime, topic: req.topic, task: req.task, deliveryOrigin: req.deliveryOrigin, ...(req.continueWork ? { continueWork: true } : {}), ...(req.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) },
       { cfg, env },
     )
 }
@@ -227,7 +228,7 @@ export function makeEphemeralRouteDeps(
 ): EphemeralRouteDeps {
   return {
     isEphemeral: cwd => isEphemeralPeer(cwd),
-    deliver: async ({ peer, envelope, topic, runtime, sentAt, suppressInitialPrompt, coreNotice, explicitRuntime, failoverEligible, failoverTaskId, failoverVisited, failoverQueueAtMs, failoverQueueOrderNs }) => {
+    deliver: async ({ peer, envelope, topic, runtime, sentAt, deliveryOrigin, suppressInitialPrompt, coreNotice, explicitRuntime, failoverEligible, failoverTaskId, failoverVisited, failoverQueueAtMs, failoverQueueOrderNs }) => {
       const rt = resolveWakeRuntime(runtime, peer)
       if (!rt.ok) return rt
       // Eligible work shares the default FIFO; exact work stays in its original
@@ -235,7 +236,7 @@ export function makeEphemeralRouteDeps(
       const identity = buildProcessAddress(failoverEligible ? peer.runtime : rt.value, peer.personality)
       let depth: number
       try {
-        depth = enqueueEphemeralTask(cfg, identity, { task: envelope, topic, ...(failoverEligible && Number.isFinite(failoverQueueAtMs) ? { fifoAtMs: failoverQueueAtMs } : {}), ...(failoverEligible && failoverQueueOrderNs ? { fifoOrderNs: failoverQueueOrderNs } : {}), ...(failoverEligible ? { failoverEligible, failoverTaskId, failoverVisited } : {}), ...(explicitRuntime ? { explicitRuntime: true } : {}), ...(suppressInitialPrompt ? { suppressInitialPrompt: true } : {}), ...(coreNotice ? { coreNotice: true } : {}) })
+        depth = enqueueEphemeralTask(cfg, identity, { task: envelope, topic, deliveryOrigin, ...(failoverEligible && Number.isFinite(failoverQueueAtMs) ? { fifoAtMs: failoverQueueAtMs } : {}), ...(failoverEligible && failoverQueueOrderNs ? { fifoOrderNs: failoverQueueOrderNs } : {}), ...(failoverEligible ? { failoverEligible, failoverTaskId, failoverVisited } : {}), ...(explicitRuntime ? { explicitRuntime: true } : {}), ...(suppressInitialPrompt ? { suppressInitialPrompt: true } : {}), ...(coreNotice ? { coreNotice: true } : {}) })
       } catch (e) {
         return err(
           `ephemeral enqueue failed for "${peer.personality}": ${e instanceof Error ? e.message : String(e)}; message NOT queued`,
@@ -340,7 +341,7 @@ export async function processInflight(
    *  peer named `iapeer`, and a host without it skipped the notice silently (linus 18.10). */
   const sendNotice = async (to: { personality: string; runtime: string }, message: string, topic: string): Promise<{ ok: boolean; reason: string }> => {
     try {
-      const n = await send(systemCaller(), { personality: to.personality, runtime: to.runtime, message, topic }, { ...routeDeps, coreNotice: true })
+      const n = await send(systemCaller(), { personality: to.personality, runtime: to.runtime, message, topic }, { ...routeDeps, deliveryOrigin: undefined, coreNotice: true })
       return n.ok ? { ok: true, reason: '' } : { ok: false, reason: n.error.message }
     } catch (x) {
       return { ok: false, reason: x instanceof Error ? x.message : String(x) }
@@ -384,7 +385,7 @@ export async function processInflight(
       writeAcceptance(acceptanceRunDir, {
         id, identity: e.identity, token: e.sessionToken ?? '', home: env.HOME ?? '', cwd: e.cwd,
         message: e.rendered, snapshot: { offsets: [], historyOffset: 0 },
-        status: 'pending', managed: true, createdAt: e.ts, updatedAt: Date.now(),
+        status: 'pending', managed: true, deliveryOrigin: e.deliveryOrigin, createdAt: e.ts, updatedAt: Date.now(),
         writerPid: process.pid, writerToken: null,
       })
   }
@@ -421,7 +422,15 @@ export async function processInflight(
       const e = entries[0]!
       const summary = entries.length > 1 ? `\nAffected deliveries (${entries.length}):\n` + entries.map(x => `${x.sentAt}${x.topic ? ` topic=${x.topic}` : ''}: ${x.message.split('\n')[0]!.slice(0, 200)}`).join('\n') : ''
       const notified = await notifySender(e, interruptedNotice(e) + summary)
-      appendDeliveryEvent(cfg.eventLogDir, { ev: 'inflight-interrupted', caller: `${e.caller.runtime}-${e.caller.personality}`, to: e.personality, rt: e.runtime, ok: 'false', notified, count: entries.length })
+      const logInterrupted = (entry: InflightEntry, count: number) => appendDeliveryEvent(cfg.eventLogDir, {
+        ev: 'inflight-interrupted', caller: `${entry.caller.runtime}-${entry.caller.personality}`,
+        to: entry.personality, rt: entry.runtime, ok: 'false', notified, count,
+        ...(count === 1 ? deliveryOriginFields(entry.deliveryOrigin) : {}),
+      })
+      // Preserve the single grouped notice. A mixed origin group must be logged
+      // per delivery so a monitor can suppress only the attributed digest.
+      if (entries.some(x => x.deliveryOrigin)) for (const x of entries) logInterrupted(x, 1)
+      else logInterrupted(e, entries.length)
     }
   }
   for (const identity of listOrphanIdentities(cfg.stateDir)) {
@@ -433,7 +442,7 @@ export async function processInflight(
       }
       if (e.runtime === 'codex' || e.pendingDeliveryId) {
         const notified = await notifySender(e, interruptedNotice(e))
-        appendDeliveryEvent(cfg.eventLogDir, { ev: 'inflight-interrupted', caller: `${e.caller.runtime}-${e.caller.personality}`, to: e.personality, rt: e.runtime, ok: 'false', notified })
+        appendDeliveryEvent(cfg.eventLogDir, { ev: 'inflight-interrupted', caller: `${e.caller.runtime}-${e.caller.personality}`, to: e.personality, rt: e.runtime, ok: 'false', notified, ...deliveryOriginFields(e.deliveryOrigin) })
         continue
       }
       const index = readPeersIndex({ env })
@@ -446,10 +455,10 @@ export async function processInflight(
         const r = await send(
           caller,
           { personality: e.personality, runtime: e.runtime, message: redeliveryMessage(e), ...(e.topic ? { topic: e.topic } : {}), ...(e.attachments?.length ? { attachments: e.attachments } : {}) },
-          routeDeps,
+          { ...routeDeps, deliveryOrigin: e.deliveryOrigin },
         )
         if (r.ok) {
-          appendDeliveryEvent(cfg.eventLogDir, { ev: 'inflight-redelivered', caller: `${e.caller.runtime}-${e.caller.personality}`, to: e.personality, rt: e.runtime, ok: 'true', woke: String(r.value.woke) })
+          appendDeliveryEvent(cfg.eventLogDir, { ev: 'inflight-redelivered', caller: `${e.caller.runtime}-${e.caller.personality}`, to: e.personality, rt: e.runtime, ok: 'true', woke: String(r.value.woke), ...deliveryOriginFields(e.deliveryOrigin) })
           continue
         }
         reason = r.error.message
@@ -458,7 +467,7 @@ export async function processInflight(
       }
       // Redelivery failed → the sender must learn it explicitly.
       const notified = await notifySender(e, undeliveredNotice(e, reason))
-      appendDeliveryEvent(cfg.eventLogDir, { ev: 'inflight-undelivered', caller: `${e.caller.runtime}-${e.caller.personality}`, to: e.personality, rt: e.runtime, ok: 'false', err: reason.slice(0, 300), notified })
+      appendDeliveryEvent(cfg.eventLogDir, { ev: 'inflight-undelivered', caller: `${e.caller.runtime}-${e.caller.personality}`, to: e.personality, rt: e.runtime, ok: 'false', err: reason.slice(0, 300), notified, ...deliveryOriginFields(e.deliveryOrigin) })
     }
   }
 }
@@ -480,6 +489,13 @@ export function makeComposerQueueRouteDeps(cfg: LifecycleConfig, env: NodeJS.Pro
     noteDelivered: identity => setLastDelivered(cfg, identity),
     noteInflight: makeNoteInflight(cfg),
     onDelivered,
+    noteOutcome: (job, error) => {
+      const fields = deliveryOriginFields(job.inflight?.deliveryOrigin)
+      if (!fields.origin) return
+      appendDeliveryEvent(cfg.eventLogDir, { ev: 'composer-delivery', caller: job.caller.address,
+        to: job.target.personality, rt: job.target.runtime, topic: job.topic,
+        ok: String(error === undefined), err: error?.slice(0, 300), ...fields })
+    },
     notifyFailed: async (job, reason) => {
       // The core's system identity — exists on every install and is never a peer, so there is no
       // missing-sender case and no self-send to guard (it used to be the peer named `iapeer`).

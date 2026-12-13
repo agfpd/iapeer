@@ -21,6 +21,7 @@
 // wake leaves the task at the head for the next supervise-tick drain. See
 // drainEphemeralQueue.
 
+import { deliveryOriginFields, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { parseSessionName } from '../core/socket.ts'
@@ -28,6 +29,7 @@ import type { LifecycleConfig } from './index.ts'
 
 /** One queued task for an ephemeral worker. */
 export interface EphemeralQueueItem {
+  deliveryOrigin?: DeliveryOrigin
   /** Core-only failover dispatch keeps the original router acceptance order. */
   fifoAtMs?: number
   /** Original queue creation order, retained through every failover hop. */
@@ -110,7 +112,7 @@ export function enqueueEphemeralTask(
   const dir = ephemeralQueueDir(cfg, identity)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const tmp = join(dir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
-  writeFileSync(tmp, JSON.stringify({ task: item.task, ...(item.fifoAtMs !== undefined ? { fifoAtMs: item.fifoAtMs } : {}), ...(item.fifoOrderNs ? { fifoOrderNs: item.fifoOrderNs } : {}), ...(item.failoverEligible ? { failoverEligible: true, failoverTaskId: item.failoverTaskId, failoverVisited: item.failoverVisited } : {}), ...(item.topic ? { topic: item.topic } : {}), ...(item.explicitRuntime ? { explicitRuntime: true } : {}), ...(item.coreNotice ? { coreNotice: true } : {}), ...(item.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) }), {
+  writeFileSync(tmp, JSON.stringify({ task: item.task, deliveryOrigin: item.deliveryOrigin, ...(item.fifoAtMs !== undefined ? { fifoAtMs: item.fifoAtMs } : {}), ...(item.fifoOrderNs ? { fifoOrderNs: item.fifoOrderNs } : {}), ...(item.failoverEligible ? { failoverEligible: true, failoverTaskId: item.failoverTaskId, failoverVisited: item.failoverVisited } : {}), ...(item.topic ? { topic: item.topic } : {}), ...(item.explicitRuntime ? { explicitRuntime: true } : {}), ...(item.coreNotice ? { coreNotice: true } : {}), ...(item.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) }), {
     mode: 0o600,
   })
   try {
@@ -156,7 +158,8 @@ export function peekEphemeralTask(cfg: LifecycleConfig, identity: string, readOn
     try {
       const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
       if (typeof raw.task === 'string' && raw.task.length > 0) {
-        candidates.push({ seq, task: raw.task, topic: typeof raw.topic === 'string' ? raw.topic : undefined,
+        const origin = raw.deliveryOrigin as DeliveryOrigin | undefined
+        candidates.push({ seq, task: raw.task, ...(deliveryOriginFields(origin).origin ? { deliveryOrigin: origin } : {}), topic: typeof raw.topic === 'string' ? raw.topic : undefined,
           ...(typeof raw.fifoAtMs === 'number' && Number.isFinite(raw.fifoAtMs) && raw.fifoAtMs >= 0 ? { fifoAtMs: raw.fifoAtMs } : {}),
           ...(typeof raw.fifoOrderNs === 'string' && /^\d{1,30}$/.test(raw.fifoOrderNs) ? { fifoOrderNs: raw.fifoOrderNs } : {}),
           ...(raw.failoverEligible === true ? { failoverEligible: true as const, failoverTaskId: typeof raw.failoverTaskId === 'string' ? raw.failoverTaskId : undefined,
