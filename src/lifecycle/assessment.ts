@@ -89,14 +89,24 @@ export function clock(now: number, timeZone?: string) {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
+    minute: '2-digit',
     hourCycle: 'h23',
   }).formatToParts(now)
   const get = (k: string) => parts.find((x) => x.type === k)!.value
-  const h = Number(get('hour'))
+  // Only the local slot is minute-granular. Quiet time and spacing use
+  // elapsed milliseconds, including the seconds of the last real input.
+  const minute = Number(get('hour')) * 60 + Number(get('minute'))
   return {
     day: [get('year'), get('month'), get('day')].join('-'),
-    window: h >= 1 && h < 5 ? 'night' : h >= 6 && h < 10 ? 'reserve' : undefined,
+    window: minute >= 60 && minute <= 300 ? 'night' : minute >= 360 && minute <= 600 ? 'reserve' : undefined,
   }
+}
+export type DispatchSlot = { atMs: number; timeZone?: string }
+export function sameSlot(slot: DispatchSlot, now: number): boolean {
+  if (!Number.isSafeInteger(slot.atMs) || slot.atMs > now) return false
+  const planned = clock(slot.atMs, slot.timeZone)
+  const actual = clock(now, slot.timeZone)
+  return !!planned.window && planned.day === actual.day && planned.window === actual.window
 }
 export function decisionKey(s: Sample) {
   return (

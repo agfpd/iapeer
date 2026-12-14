@@ -41,6 +41,7 @@ import {
   eligible,
   enabled,
   confirmedEvidence,
+  sameSlot,
   hour,
   keys,
   prompt,
@@ -299,7 +300,7 @@ async function offer(
     return false
   const now = Date.now()
   const plan = eligible(dir, s, due, now)
-  if (!plan) return false
+  if (!plan || (preview && !sameSlot({ atMs: preview.atMs, timeZone: enabled(dir)?.timeZone }, now))) return false
   const a: Active = {
     ...s,
     v: 1,
@@ -325,7 +326,8 @@ async function offer(
     !available(cfg, env, s, pending) ||
     lease.ready.hosting !== token(cfg, env, s.identity) ||
     clock(Date.now(), conf.timeZone).day !== plan.day ||
-    (plan.source === 'night' && (!clock(Date.now(), conf.timeZone).window || Date.now() - final.global < 4 * hour))
+    (plan.source === 'night' &&
+      (!sameSlot({ atMs: now, timeZone: conf.timeZone }, Date.now()) || Date.now() - final.global < 4 * hour))
   ) {
     drop(dir, decisionKey(s))
     drop(dir, key(s.identity))
@@ -333,7 +335,14 @@ async function offer(
     return false
   }
   if (plan.source === 'night') save(dir, 'last-offer', Date.now())
-  const result = await lease.assess(prompt(a))
+  const slot = plan.source === 'night' ? { atMs: now, timeZone: conf.timeZone } : undefined
+  const result = await lease.assess(prompt(a), slot)
+  if (result.error === 'assessment window closed') {
+    drop(dir, decisionKey(s))
+    drop(dir, key(s.identity))
+    log(cfg, env, a, 'cancelled-before-submit')
+    return false
+  }
   if (result.messageID && lease.ready.nativeCursor) {
     const { launchID, sessionID } = lease.ready.nativeCursor
     a.opencodeInput = { launchID, sessionID, messageID: result.messageID }

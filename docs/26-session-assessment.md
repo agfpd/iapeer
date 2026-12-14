@@ -86,7 +86,9 @@ A current native call footprint, not cumulative billing, is required:
 Below 100000 skip. Above 250000 offer only at the normal idle-reap boundary,
 irrespective of the wall-clock window. For 100000–250000 inclusive require
 positive routed work evidence in the last 12 hours. Local windows are
-[01:00,05:00) and [06:00,10:00); require four hours of continuous, globally
+01:00–05:00 and 06:00–10:00, inclusive to the minute (05:00:59.999
+and 10:00:59.999 are in; 05:01 and 10:01 are out). Never round the last
+input time: require four full hours of continuous, globally
 quiet observation. Space dispatches by at least five minutes from actual
 submission, not from slot labels. The supervision tick can make them later.
 Do not start a backlog after either window. Skip refreshed contexts in the

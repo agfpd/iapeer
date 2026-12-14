@@ -89,19 +89,60 @@ function heartbeats(dir: string, now: number, last = now - 4 * hour, byPeer = {}
       byPeer,
     })
 }
-test('local half-open windows and explicit timezone, no catch-up', () => {
+test('local windows include the entire final minute and explicit timezone, no catch-up', () => {
   const at = (h: number) => Date.UTC(2026, 11, 14, h)
-  expect([0, 1, 4, 5, 6, 9, 10, 23].map((h) => clock(at(h), 'UTC').window)).toEqual([
-    undefined,
-    'night',
-    'night',
-    undefined,
-    'reserve',
-    'reserve',
-    undefined,
-    undefined,
-  ])
+  for (const [start, end, window] of [
+    [1, 5, 'night'],
+    [6, 10, 'reserve'],
+  ] as const) {
+    for (const [zone, offset] of [
+      ['UTC', 0],
+      ['Europe/Moscow', 3],
+    ] as const) {
+      const slot = (t: number) => clock(t - offset * hour, zone).window
+      expect(slot(at(start) - 1)).toBeUndefined()
+      expect(slot(at(start))).toBe(window)
+      expect(slot(at(end))).toBe(window)
+      expect(slot(at(end) + 59999)).toBe(window)
+      expect(slot(at(end) + 60000)).toBeUndefined()
+    }
+  }
   expect(clock(at(22), 'Europe/Moscow')).toEqual({ day: '2026-12-15', window: 'night' })
+})
+test('Moscow: 01:00 → 05:00 and 06:00 → 10:00 require four full hours, never round or catch up', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'assessment-edge-'))
+  try {
+    save(dir, 'enabled', { v: 1, enabled: true, timeZone: 'Europe/Moscow' })
+    for (const endHour of [5, 10]) {
+      const end = Date.UTC(2026, 11, 14, endHour - 3)
+      const input = end - 4 * hour
+      const s: Sample = {
+        identity: 'codex-one',
+        runtime: 'codex',
+        personality: 'one',
+        cwd: dir,
+        wokeAt: input,
+        sessionId: 'native',
+        sessionStart: input,
+        terminal: input + 1,
+        work: input,
+        idleFrom: input,
+        tokens: 100000,
+      }
+      const allowed = (now: number, last = input) => {
+        heartbeats(dir, now, last)
+        return !!eligible(dir, s, false, now)
+      }
+      expect(allowed(end - 1)).toBe(false)
+      expect(allowed(end)).toBe(true)
+      expect(allowed(end, input + 1)).toBe(false)
+      expect(allowed(end + 59999, input + 59999)).toBe(true)
+      expect(allowed(end + 60000)).toBe(false)
+      expect(allowed(end + 60000, input + 60000)).toBe(false)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 test('fail closed, exact thresholds, clock from actual submission, session-scoped refusal across restart', () => {
   const dir = mkdtempSync(join(tmpdir(), 'assessment-policy-'))

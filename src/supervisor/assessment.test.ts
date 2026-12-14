@@ -77,6 +77,9 @@ for (const runtime of ['codex', 'opencode'])
         try {
           expect(lease.ready).toMatchObject({ ok: true, resumeRef: 'exact', contextTokens: 130001 })
           const text = '[iapeer assessment v1 id=11111111-1111-4111-8111-111111111111]\nfixture'
+          const stale = await lease.assess(text, { atMs: Date.UTC(2020, 0, 1, 2), timeZone: 'Europe/Moscow' })
+          expect(stale).toMatchObject({ ok: false, error: 'assessment window closed' })
+          expect(existsSync(join(root, 'result'))).toBe(false)
           const receipt = await lease.assess(text)
           expect(receipt.ok).toBe(true)
           if (runtime === 'opencode') expect(receipt.messageID).toBeDefined()

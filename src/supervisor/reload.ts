@@ -1,3 +1,4 @@
+import type { DispatchSlot } from '../lifecycle/assessment.ts'
 // Input-fence client. Holding the connection owns a short lease; a crash/disconnect releases it.
 // Old hosts ignore this frame: timeout means pending-until-natural-restart, NEVER permission to kill.
 import { connect } from 'node:net'
@@ -25,7 +26,7 @@ export interface ReloadReply {
 }
 export async function fenceHost(runDir: string, identity: string, selfFresh = false, hasMessage = false, assessment = false): Promise<{
   ready: ReloadReply
-  assess: (text: string) => Promise<ReloadReply>
+  assess: (text: string, slot?: DispatchSlot) => Promise<ReloadReply>
   retire: (transition?: string) => Promise<ReloadReply>
   close: () => void
 }> {
@@ -54,5 +55,10 @@ export async function fenceHost(runDir: string, identity: string, selfFresh = fa
   // Already-running Claude/Codex supervisors understand the v1 fence verb.
   const selfFreshOp = hasMessage && identity.startsWith('opencode-') ? 'acquire-self-fresh-message' : 'acquire-self-fresh'
   const ready = await request(selfFresh ? selfFreshOp : assessment ? 'acquire-assessment' : 'acquire')
-  return { ready, assess: text => request('assess:' + text), retire: transition => request(transition ? `retire-self-fresh:${transition}` : 'retire'), close: () => socket.destroy() }
+  return {
+    ready,
+    assess: (text, slot) => request(slot ? 'assess-window:' + JSON.stringify({ text, slot }) : 'assess:' + text),
+    retire: transition => request(transition ? `retire-self-fresh:${transition}` : 'retire'),
+    close: () => socket.destroy(),
+  }
 }

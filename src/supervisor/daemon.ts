@@ -10,6 +10,7 @@
 // committed text rows; see repaint) — NOT a replay of the child's raw frames and NOT a SerializeAddon
 // dump, both of which corrupt scrollback for a relative-cursor, no-scroll-region TUI like claude.
 // @xterm/headless bundles under `bun build --compile` (pure JS; the Bun-native pty has no native addon).
+import { sameSlot } from '../lifecycle/assessment.ts'
 import { Terminal } from '@xterm/headless'
 import { SerializeAddon } from '@xterm/addon-serialize'
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
@@ -650,8 +651,19 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
           reply(r)
           if (!r.ok) releaseFence()
         }).catch(e => { reply({ ok: false, error: String(e) }); releaseFence() })
-      } else if (op.startsWith('assess:')) {
-        const text = op.slice(7)
+      } else if (op.startsWith('assess:') || op.startsWith('assess-window:')) {
+        let text = op.slice(7)
+        if (op.startsWith('assess-window:')) {
+          // A delayed IPC frame must not carry a scheduled offer past its
+          // window. Check before the first irreversible native write.
+          try {
+            const packet = JSON.parse(op.slice('assess-window:'.length))
+            if (typeof packet.text !== 'string' || !sameSlot(packet.slot, Date.now())) {
+              reply({ ok: false, error: 'assessment window closed' }); return
+            }
+            text = packet.text
+          } catch { reply({ ok: false, error: 'invalid assessment window' }); return }
+        }
         if (!fence?.assessment || fence.owner !== s || fence.selfFresh || !fence.ready?.ok || !fence.ready.contextTokens ||
             fence.sealing || fence.committed || clients.size !== 1 || fence.until <= Date.now() ||
             !/^\[iapeer assessment v1 id=[0-9a-f-]{36}\]\n/.test(text) || /[\x00-\x09\x0b-\x1f]/.test(text)) {
