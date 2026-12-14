@@ -272,7 +272,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   let writeSeq = 0
   let lastInputAt = 0
   let inputSeq = 0
-  type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean; selfFresh?: boolean; sealing?: boolean }
+  type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean; selfFresh?: boolean; sealing?: boolean; assessment?: boolean }
   let fence: Fence | undefined
   let fenceSeq = 0
   const structuralDir = env.IAPEER_OPENCODE_DIR
@@ -587,11 +587,12 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     if (type === FRAME_RELOAD) {
       const reply = (r: ReloadReply) => s.write(frame(FRAME_RELOAD, JSON.stringify(r)))
       const op = payload.toString()
-      if (op === 'acquire' || op === 'acquire-self-fresh' || op === 'acquire-self-fresh-message') {
+      if (op === 'acquire' || op === 'acquire-assessment' || op === 'acquire-self-fresh' || op === 'acquire-self-fresh-message') {
         if (fence || clients.size !== 1) { reply({ ok: false, pending: true, error: 'input/attach is active; waiting for an unattached turn boundary' }); return }
         const lease: Fence = { owner: s as object, token: `${process.pid}:${++fenceSeq}`, until: Date.now() + 4000 }
         fence = lease
-        if (op !== 'acquire') {
+        lease.assessment = op === 'acquire-assessment'
+        if (op !== 'acquire' && !lease.assessment) {
           if (runtime === 'opencode' && structuralDir && env.IAPEER_OPENCODE_LAUNCH_ID) {
             // A structural prompt can advance the native journal after earlier
             // PTY keystrokes without proving those keystrokes actually submitted.
@@ -631,17 +632,51 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
         }
         const evaluate = async (): Promise<ReloadReply> => {
           if (runtime === 'opencode' && structuralDir) {
-            const r = await opencodeControl(join(structuralDir, 'control.sock'), { op: 'prepareReload', token: lease.token, notBefore: lastInputAt }, 1000)
-            return r.ok && r.sessionID ? { ok: true, resumeRef: r.sessionID } : { ok: false, pending: true, error: r.error ?? 'OpenCode has no idle session to resume' }
+            if (lease.assessment && (inputSeq !== 0 || !env.IAPEER_OPENCODE_LAUNCH_ID))
+              return { ok:false, error:'unattributed OpenCode input' }
+            const r = await opencodeControl(join(structuralDir, 'control.sock'), lease.assessment
+              ? { op: 'prepareContinuity', token: lease.token, launchID: env.IAPEER_OPENCODE_LAUNCH_ID!, notBefore: lastInputAt }
+              : { op: 'prepareReload', token: lease.token, notBefore: lastInputAt }, 1000)
+            return r.ok && r.sessionID ? { ok: true, resumeRef: r.sessionID, sessionStartedMs: r.sessionStartedMs,
+              contextTokens: r.contextTokens, terminalMs: r.terminalMs, userMs: r.userMs,
+              nativeCursor: r.launchID && r.inputRevision !== undefined ? { launchID: r.launchID, sessionID: r.sessionID, revision: r.inputRevision } : undefined } : { ok: false, pending: true, error: r.error ?? 'OpenCode has no idle session to resume' }
           }
           return nativeIdle({ runtime, childPid: child.pid, cwd: opts.cwd ?? runDir, env, lastInputAt })
         }
         void evaluate().then(r => {
           if (fence !== lease) return
+          if (r.ok) { r.hosting = env.IAPEER_HOST_TOKEN; r.inputSeq = inputSeq }
           lease.ready = r
           reply(r)
           if (!r.ok) releaseFence()
         }).catch(e => { reply({ ok: false, error: String(e) }); releaseFence() })
+      } else if (op.startsWith('assess:')) {
+        const text = op.slice(7)
+        if (!fence?.assessment || fence.owner !== s || fence.selfFresh || !fence.ready?.ok || !fence.ready.contextTokens ||
+            fence.sealing || fence.committed || clients.size !== 1 || fence.until <= Date.now() ||
+            !/^\[iapeer assessment v1 id=[0-9a-f-]{36}\]\n/.test(text) || /[\x00-\x09\x0b-\x1f]/.test(text)) {
+          reply({ ok: false, error: 'assessment fence unavailable' }); return
+        }
+        const lease = fence
+        lease.sealing = true
+        if (runtime === 'opencode' && structuralDir) {
+          void opencodeControl(join(structuralDir, 'control.sock'), { op: 'assess', token: lease.token, text })
+            .then(r => reply({ ok: r.ok, messageID: r.messageID })).catch(() => reply({ ok: false }))
+        } else {
+          // Single owner from native idle proof through paste + submit. No retry
+          // after a disconnect: the daemon recorded the attempt before this RPC.
+          lease.committed = true
+          lastInputAt = Date.now()
+          inputSeq++
+          child.terminal.write('\x1b[200~' + text + '\x1b[201~')
+          setTimeout(() => {
+            if (fence !== lease) return
+            child.terminal.write('\r')
+            lease.committed = false
+            releaseFence()
+            reply({ ok: true })
+          }, 300)
+        }
       } else if (op === 'retire' || op.startsWith('retire-self-fresh:')) {
         if (fence?.owner !== s || !fence.ready?.ok || fence.sealing || fence.committed || fence.until < Date.now()) { reply({ ok: false, error: 'reload fence expired or in use' }); return }
         const lease = fence
@@ -661,11 +696,11 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
           reply(fence.ready)
           // Keep the input fence closed while the response flushes. No client can submit work
           // between the native idle proof and shutdown. No timer/await reopens a committed fence.
-          const cause = fence.selfFresh ? 'self-fresh-continuity' : 'capability-reload'
+          const cause = fence.selfFresh ? 'self-fresh-continuity' : fence.assessment ? 'assessment-sleep' : 'capability-reload'
           setTimeout(() => shutdown(cause), 25)
         }
-        if (lease.selfFresh && lease.ready?.nativeCursor && structuralDir) {
-          if (!/^retire-self-fresh:[0-9a-f-]{36}$/.test(op)) { reply({ ok: false, error: 'continuity retirement requires a transition ID' }); return }
+        if ((lease.selfFresh || lease.assessment) && lease.ready?.nativeCursor && structuralDir) {
+          if (lease.selfFresh && !/^retire-self-fresh:[0-9a-f-]{36}$/.test(op)) { reply({ ok: false, error: 'continuity retirement requires a transition ID' }); return }
           lease.sealing = true
           const cursor = lease.ready.nativeCursor
           void opencodeControl(join(structuralDir, 'control.sock'), { op: 'sealContinuity', token: lease.token, launchID: cursor.launchID }, 1000)

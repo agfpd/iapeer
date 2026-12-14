@@ -1,3 +1,4 @@
+import { assessmentPass } from './assessment.ts'
 // Production daemon main — THE composition point. The library `startDaemon`
 // (daemon/index.ts) is transport-only (route / deliver / liveness) and takes the
 // lifecycle primitives as INJECTED hooks; this module wires them:
@@ -709,10 +710,11 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
       } catch { /* best-effort */ }
     },
   })
+  const pending = (identity: string) => !!composerQueue.hasPending?.(identity) ||
+    broker.list().some(item => `${item.runtime}-${item.personality}` === identity)
   const handle = await startDaemon({
     continuityGate,
-    selfFresh: continuityHandler(cfg, env, identity => !!composerQueue.hasPending?.(identity) ||
-      broker.list().some(item => `${item.runtime}-${item.personality}` === identity)),
+    selfFresh: continuityHandler(cfg, env, pending),
     wake: makeWakeFn(cfg, env),
     // M2 arm-on-outbound (see makeArmEphemeralOnDelivered): ephemeral caller's ok
     // send ⇒ armed for the supervise quiet-reap. No-op for every other caller.
@@ -764,7 +766,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
           noteDelivered: identity => setLastDelivered(cfg, identity) }, board)
         await processAcceptance({ runDir: cfg.supervisorRunDir ?? join(cfg.stateDir, '..', 'supervisor'), logDir: cfg.eventLogDir, env, board,
           routeDeps: { env, continuityGate, wake: makeWakeFn(cfg, env), noteInflight } })
-        const outcomes = superviseTick(cfg, { env })
+        const outcomes = await assessmentPass(cfg, env, pending)
         await processEagerRelaunches(cfg, outcomes, { env })
         // Orphaned-eager fallback: a .new-eager whose session died WITHOUT a .session
         // on disk is invisible to superviseTick — relaunch it fresh here (H4-guarded;

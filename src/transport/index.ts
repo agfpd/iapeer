@@ -1,3 +1,4 @@
+import { noteNatural } from '../lifecycle/assessment.ts'
 // Transport — liveness scan + delivery target resolution + tmux delivery, plus
 // the Ф1 route-and-deliver orchestration (NO wake yet — a miss returns an
 // explicit "offline" signal; wake-on-miss lands in Ф2). Consolidated from
@@ -1608,7 +1609,7 @@ type AgentRuntimeSelection = { runtime?: string; eligible: boolean; guard?: () =
 
 export interface RouteDeps {
   /** Cross-process custody gate for a normal agent endpoint. */
-  continuityGate?: (identity: string, work: boolean, route: () => Promise<Result<RouteResult>>, external?: boolean) => Promise<Result<RouteResult>>
+  continuityGate?: (identity: string, work: boolean, route: () => Promise<Result<RouteResult>>, external?: boolean, topic?: string) => Promise<Result<RouteResult>>
   /** cfg-bound provider selector. Does not treat timeouts as provider failures. */
   selectAgentRuntime?: (peer: PeerRecord, runtime: string | undefined, caller: ResolvedCaller) => Result<AgentRuntimeSelection> | Promise<Result<AgentRuntimeSelection>>
   /** Internal transfer preserves automatic routing provenance without exposing a tool flag. */
@@ -2065,6 +2066,8 @@ export async function routeSend(
   input: SendToPeerInput,
   deps: RouteDeps = {},
 ): Promise<Result<RouteResult>> {
+  if (caller.intelligence === 'natural') noteNatural(join(resolveGlobalRoot(deps.env ?? process.env),
+    STATE_DIR, 'iapeer', 'assessment-v1'), input.personality)
   const result = await routeSendInner(caller, input, deps)
   // Origin-guard stamps — AFTER an ok outcome only (a failed send answered nothing and
   // carried no inbound). Best-effort: a stamp failure must never fail a delivered
@@ -2231,7 +2234,7 @@ async function routeSendInner(
 
   const workInput = caller.runtime !== 'core' && !deps.coreNotice && !deps.wakeContinueWork
   const route = () => deliverRouted(peer)
-  return deps.continuityGate ? deps.continuityGate(buildProcessAddress(runtime ?? peer.runtime, personality), workInput, route, caller.personality !== personality) : route()
+  return deps.continuityGate ? deps.continuityGate(buildProcessAddress(runtime ?? peer.runtime, personality), workInput, route, caller.personality !== personality, topic) : route()
 
   async function deliverRouted(peer: PeerRecord): Promise<Result<RouteResult>> {
     const nativeWindowStartMs = Date.now()

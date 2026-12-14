@@ -66,7 +66,7 @@ export function nativeIdle(args: { runtime: string; childPid: number; cwd: strin
       const slice = readSessionSlices(file, 1024 * 1024)
       const turn = strictClaudeIdle(slice?.tail ?? '')
       if (!turn.idle || turn.at < lastInputAt || turn.userAt < lastInputAt) return pending('waiting for an explicit terminal Claude turn and consumed input')
-      return { ok: true, resumeRef: s.sessionId }
+      return { ok: true, resumeRef: s.sessionId, nativeFile: file, terminalMs: turn.at, userMs: turn.userAt, ...nativeMetrics(runtime, file) }
     }
     if (runtime === 'codex') {
       const session = codexNativeSession(childPid, cwd, env)
@@ -75,7 +75,7 @@ export function nativeIdle(args: { runtime: string; childPid: number; cwd: strin
       const slice = readSessionSlices(file, 1024 * 1024)
       const turn = strictCodexIdle(slice?.tail ?? '')
       if (!turn.idle || turn.at < lastInputAt || turn.userAt < lastInputAt) return pending('native Codex turn is busy or has unrecorded input')
-      return { ok: true, resumeRef: meta.payload.id }
+      return { ok: true, resumeRef: meta.payload.id, nativeFile: file, terminalMs: turn.at, userMs: turn.userAt, ...nativeMetrics(runtime, file) }
     }
     return pending(`no native idle gate for ${runtime}`)
   } catch { return pending('native idle evidence is unavailable') }
@@ -103,7 +103,7 @@ export function contextSample(runtime: string, tail: string): number | undefined
     try {
       const row = JSON.parse(line)
       if (runtime === 'codex') {
-        if (row.type === 'compacted' || row.payload?.type === 'context_compacted') return
+        if (row.type === 'compacted' || ['context_compacted','user_message','task_started','turn_aborted'].includes(row.payload?.type)) return
         if (row.type !== 'event_msg' || row.payload?.type !== 'token_count') continue
         const n = row.payload.info?.last_token_usage?.total_tokens
         return Number.isSafeInteger(n) && n > 0 ? n : undefined

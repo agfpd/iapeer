@@ -8,6 +8,9 @@ import { join } from 'node:path'
 export const continuityRetirementPath = (runDir: string, identity: string) => join(runDir, `${identity}.continuity-retired`)
 
 export interface ReloadReply {
+  terminalMs?: number
+  userMs?: number
+  messageID?: string
   contextTokens?: number
   sessionStartedMs?: number
   lastUserID?: string
@@ -20,8 +23,9 @@ export interface ReloadReply {
   nativeFile?: string
   nativeCursor?: { launchID: string; sessionID: string; revision: number; outstandingID?: string }
 }
-export async function fenceHost(runDir: string, identity: string, selfFresh = false, hasMessage = false): Promise<{
+export async function fenceHost(runDir: string, identity: string, selfFresh = false, hasMessage = false, assessment = false): Promise<{
   ready: ReloadReply
+  assess: (text: string) => Promise<ReloadReply>
   retire: (transition?: string) => Promise<ReloadReply>
   close: () => void
 }> {
@@ -49,6 +53,6 @@ export async function fenceHost(runDir: string, identity: string, selfFresh = fa
   // Only OpenCode needs a distinct native barrier for a busy-message turn.
   // Already-running Claude/Codex supervisors understand the v1 fence verb.
   const selfFreshOp = hasMessage && identity.startsWith('opencode-') ? 'acquire-self-fresh-message' : 'acquire-self-fresh'
-  const ready = await request(selfFresh ? selfFreshOp : 'acquire')
-  return { ready, retire: transition => request(transition ? `retire-self-fresh:${transition}` : 'retire'), close: () => socket.destroy() }
+  const ready = await request(selfFresh ? selfFreshOp : assessment ? 'acquire-assessment' : 'acquire')
+  return { ready, assess: text => request('assess:' + text), retire: transition => request(transition ? `retire-self-fresh:${transition}` : 'retire'), close: () => socket.destroy() }
 }

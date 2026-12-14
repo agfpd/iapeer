@@ -149,7 +149,7 @@ async function server(input) {
   }
 
   // ── session: exactly one per identity ──────────────────────────────────────
-  let sessionStartedMs, contextTokens, lastUserID
+  let sessionStartedMs, contextTokens, lastUserID, terminalMs
   let ensuring
   async function ensureSession() {
     if (state.sessionID) return state.sessionID
@@ -205,6 +205,15 @@ async function server(input) {
   let allocation
   let inputRevision = 0
   let lastNativeUserAt = 0
+  function sample(info) {
+    if (info?.role === 'user') lastNativeUserAt = Math.max(lastNativeUserAt, info.time?.created ?? 0)
+    if (info?.role !== 'assistant' || !info.time?.completed || info.time.completed < (terminalMs ?? 0)) return
+    terminalMs = info.time.completed
+    const t = info.tokens
+    const parts = [t?.input, t?.cache?.read, t?.cache?.write, t?.output, t?.reasoning]
+    contextTokens = !info.error && !info.summary && ['stop','length'].includes(info.finish) && parts.every(n => Number.isSafeInteger(n) && n >= 0)
+      ? parts.reduce((a,b) => a+b, 0) || undefined : undefined
+  }
   function continuityIdle(notBefore, continuation) {
     if (inputOperations || pendingApprovals.size || approvals.size || !state.sessionID || (notBefore && lastNativeUserAt <= notBefore)) return false
     if (!unsettledInputs.size) return state.status === 'idle'
@@ -213,7 +222,7 @@ async function server(input) {
     return state.status === 'busy' && unsettledInputs.size === 1 && startedInputs.has(active)
   }
   function continuitySnapshot(continuation) {
-    return { ok: true, launchID, sessionID: state.sessionID, lastEventSeq: state.lastEventSeq, inputRevision, sessionStartedMs, contextTokens, lastUserID,
+    return { ok: true, launchID, sessionID: state.sessionID, lastEventSeq: state.lastEventSeq, inputRevision, sessionStartedMs, contextTokens, lastUserID, terminalMs, userMs:lastNativeUserAt,
       ...(continuation ? { outstandingID: [...unsettledInputs][0] } : {}) }
   }
   async function handle(req) {
@@ -243,6 +252,12 @@ async function server(input) {
           return { ok: false, error: 'OpenCode input or session changed during continuity' }
         reloadFence.sealed = true
         return continuitySnapshot(reloadFence.continuation)
+      case 'assess':
+        if (!reloadFence?.continuity || reloadFence.sealed || reloadFence.token !== req.token ||
+            reloadFence.revision !== inputRevision || !continuityIdle(0, false) || !req.text?.startsWith('[iapeer assessment v1 id='))
+          return { ok: false, error: 'assessment lease changed' }
+        reloadFence = null
+        return handle({ op: 'deliver', text: req.text })
       case 'prepareReload':
         if (reloadFence || inputOperations || pendingInputs.size || state.status !== 'idle' || !state.sessionID || lastNativeUserAt < req.notBefore) return { ok: false, error: 'native OpenCode is busy or accepting input' }
         reloadFence = { token: req.token, until: Date.now() + 5000 }
@@ -465,7 +480,7 @@ async function server(input) {
       sessionStartedMs = got.data.time?.created
       if (resumed) {
         const hist = await client.session.messages({ path: { id: sessionID } }).catch(() => null)
-        for (const m of (hist && hist.data) || []) noteModel(m && m.info)
+        for (const m of (hist && hist.data) || []) { noteModel(m?.info); sample(m?.info) }
       }
       const warnings = await selfCheck()
       if (warnings.length) state.warnings = warnings
@@ -503,12 +518,7 @@ async function server(input) {
       const sessionID = sessionOf(type, p)
       if (type === 'message.updated' && p && sessionID === state.sessionID) noteModel(p.info)
       if (type === 'message.updated' && p && sessionID === state.sessionID) {
-        if (p.info?.role === 'assistant' && p.info.time?.completed) {
-          const t = p.info.tokens
-          const parts = [t?.input, t?.cache?.read, t?.cache?.write, t?.output, t?.reasoning]
-          contextTokens = parts.every(n => Number.isSafeInteger(n) && n >= 0) ? parts.reduce((a,b) => a+b, 0) || undefined : undefined
-        }
-        if (p.info?.role === 'user') lastNativeUserAt = Math.max(lastNativeUserAt, p.info.time?.created ?? 0)
+        sample(p.info)
         if (p.info?.role === 'assistant' && unsettledInputs.has(p.info.parentID)) startedInputs.add(p.info.parentID)
         if (p.info?.role === 'assistant' && p.info.time?.completed && ['stop', 'length', 'content-filter'].includes(p.info.finish)) {
           pendingInputs.delete(p.info.parentID)

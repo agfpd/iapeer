@@ -1,3 +1,5 @@
+import { beforeAssessmentIngress } from './assessment.ts'
+import { activeFor, enabled, confirmedEvidence, prompt, read, save, drop, type Active } from '../lifecycle/assessment.ts'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { request, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -29,7 +31,7 @@ const supported = (runtime: string) => runtime === 'claude' || runtime === 'code
 const runDir = (cfg: LifecycleConfig, env: Env) => cfg.supervisorRunDir ?? hostRunDir(env)
 const active = (r?: Continuity) => !!r && !['delivered', 'cancelled'].includes(r.phase)
 const trace = (cfg: LifecycleConfig, env: Env, r: Continuity, action = r.phase as string, newHosting?: string | null) =>
-  appendLifecycleEvent(cfg.eventLogDir, { ev: 'session-continuity', initiative: 'agent',
+  appendLifecycleEvent(cfg.eventLogDir, { ev: 'session-continuity', initiative: r.initiative ?? 'agent', assessment: r.assessmentId,
     decision: r.message === undefined ? 'park' : 'continue', result: action,
     context_tokens: r.contextTokens ?? 'unknown', session_age_ms: r.sessionAgeMs ?? 'unknown', source: 'self-fresh', identity: r.identity,
     transition: r.id, old: r.old, action, original: r.original?.id, new: newHosting ?? undefined, delivery: r.deliveryId,
@@ -41,7 +43,7 @@ const locked = <T>(cfg: LifecycleConfig, identity: string, fn: () => Promise<T>)
   withWakeLock(cfg, identity + '.ingress', fn)
 
 export function makeContinuityGate(cfg: LifecycleConfig, env: Env): NonNullable<RouteDeps['continuityGate']> {
-  return async (identity, work, route, external = true) => {
+  return async (identity, work, route, external = true, topic) => {
     const addr = parseSessionName(identity)
     if (!addr || !supported(addr.runtime) || isLaunchdManaged(addr.personality, env)) return route()
     try {
@@ -61,7 +63,18 @@ export function makeContinuityGate(cfg: LifecycleConfig, env: Env): NonNullable<
         if (after?.phase === 'closing' || after?.phase === 'ready' || after?.phase === 'blocked' ||
             (addr.runtime === 'opencode' && (after?.phase === 'sending' || after?.phase === 'uncertain'))) return err('session transition not ready; message NOT delivered')
         if (!work && after?.phase === 'parked') return err('peer parked for next work input; maintenance NOT delivered')
+        const dir = cfg.assessmentDir
+        if (dir && enabled(dir) && !await beforeAssessmentIngress(cfg,env,identity,topic))
+          return err('assessment host is returning to normal routing; retry, message NOT delivered')
         const result = await route()
+        if (dir && work && result.ok && !result.value.queued && !result.value.unconfirmed && enabled(dir)) {
+          try {
+            save(dir,'work/'+identity,Date.now())
+            drop(dir,'asleep/'+identity)
+            drop(dir,'idle/'+identity)
+            drop(dir,'expired/'+identity)
+          } catch { /* never turn delivery into a failure */ }
+        }
         // Only a new work delivery breaks the chain. A continuation, internal
         // notice or queued request cannot authorize another generation.
         if (work && external && result.ok && !result.value.queued && !result.value.unconfirmed && after && inChain(after)) {
@@ -113,12 +126,22 @@ function retiredHosting(cfg: LifecycleConfig, env: Env, r: Continuity): boolean 
  * generation and input sequence. Recovery may reapply only that same decision.
  * If direct terminal input arrived in the meantime, the old hosting wins. */
 async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Promise<void> {
+  if (r.assessmentId && retiredHosting(cfg,env,r)) {
+    await waitForExit(cfg,env,r)
+    if (current(cfg,env,r.identity) === r.old) return
+  }
   const observed = current(cfg, env, r.identity)
   if (observed && (observed !== r.old || !retireAllowed(cfg, env, r))) {
     saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled')
     return
   }
   if (observed) {
+    if (r.assessmentId) {
+      // A prepared assessment cannot be replayed against a still-live session:
+      // cancellation beats retirement if the daemon lost the original lease.
+      saveContinuity(cfg,{...r,phase:'cancelled'}); trace(cfg,env,r,'cancelled-assessment-recovery')
+      return
+    }
     const lease = await fenceHost(runDir(cfg, env), r.identity, true, r.message !== undefined)
     try {
       if (lease.ready.ok && (lease.ready.hosting !== r.old || lease.ready.inputSeq !== r.inputSeq ||
@@ -152,6 +175,11 @@ async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Pro
   const next = { ...r, phase: r.message === undefined ? 'parked' as const : 'ready' as const }
   saveContinuity(cfg, next)
   trace(cfg, env, next)
+  if (cfg.assessmentDir && enabled(cfg.assessmentDir)) {
+    save(cfg.assessmentDir,'refreshed/'+r.identity,Date.now())
+    drop(cfg.assessmentDir,'asleep/'+r.identity)
+    drop(cfg.assessmentDir,'idle/'+r.identity)
+  }
 }
 
 function sameInput(a: Pick<InflightEntry, 'opencodeInput' | 'rendered'>, b?: Pick<InflightEntry, 'opencodeInput' | 'rendered'>): boolean {
@@ -239,7 +267,27 @@ export async function beginContinuity(
         r.token.trim().replace(/^host:/, '') === old.slice(5) && ['prepared', 'sending', 'pending', 'unresolved'].includes(r.status))
       if (receipts.length > 0) return err('native input acceptance is unresolved; nothing retired')
       const work = unfinished.filter(e => e.caller.runtime !== 'core')
-      if (addr.runtime === 'opencode' && lease.ready.nativeCursor?.outstandingID &&
+      const assessment = activeFor(cfg, identity)
+      const dirA = cfg.assessmentDir
+      const interrupted = dirA && enabled(dirA) ? read<Active>(dirA,'interrupted/'+identity) : undefined
+      const expired = dirA && enabled(dirA) ? read<Active>(dirA,'expired/'+identity) : undefined
+      if (!assessment && expired?.hosting === old && !work.length)
+        return err('expired assessment is not permission to retire; wait for new work')
+      if (assessment) {
+        const times = await confirmedEvidence(dirA!, addr.personality)
+        if (!times || times.owner > assessment.owner || assessment.hosting !== old ||
+            !assessment.submitted || Date.now() >= assessment.expiresMs || work.length || input.message !== undefined ||
+            (addr.runtime === 'opencode' ? !assessment.opencodeInput ||
+              lease.ready.nativeCursor?.outstandingID !== assessment.opencodeInput.messageID ||
+              lease.ready.nativeCursor.launchID !== assessment.opencodeInput.launchID ||
+              lease.ready.nativeCursor.sessionID !== assessment.sessionId :
+              lease.ready.inputSeq !== (assessment.seq ?? 0)+1 || lease.ready.nativeFile !== assessment.file) ||
+            !deliveryProcessed({ ...assessment, ts:assessment.submitted, rendered:prompt(assessment) },env))
+          return err('assessment changed or not attributable; nothing retired')
+      }
+      if (!input.message && interrupted?.hosting === old && interrupted.expiresMs > Date.now() && work.length)
+        return err('new work arrived during assessment; keep the session')
+      if (!assessment && addr.runtime === 'opencode' && lease.ready.nativeCursor?.outstandingID &&
           (work.length !== 1 || !work[0]?.opencodeInput || work[0].opencodeInput.messageID !== lease.ready.nativeCursor.outstandingID))
         return err('OpenCode outstanding input has no exact IAP custody')
       if (work.length > 1 || (input.message === undefined && work.length && (!defer || unfinished.length !== 1))) return err('other work is unfinished; nothing retired')
@@ -258,6 +306,7 @@ export async function beginContinuity(
       }
       const previousRefreshMs = previous?.phase === 'delivered' ? previous.createdAt : previous?.previousRefreshMs
       const r: Continuity = { id: expected?.id ?? randomUUID(), identity, cwd: peer.cwd, old, inputSeq: lease.ready.inputSeq,
+        initiative: assessment?.source, assessmentId: assessment?.id,
         nativeCursor: lease.ready.nativeCursor, previousRefreshMs, previousChain: previous && inChain(previous),
         contextTokens: lease.ready.contextTokens,
         createdAt: Date.now(), phase: 'closing', message: input.message, format: 'v1', original,

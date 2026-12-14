@@ -1,3 +1,4 @@
+import { enabled as assessmentEnabled, activeFor, read as readAssessment, save as saveAssessment } from './assessment.ts'
 // Lifecycle — wake-on-miss / supervise / reap. The warm-on-demand core: a dead
 // peer is woken (spawned) on demand, its first message delivered, and idle
 // sessions are reaped. Consolidated from Spawned-Peer spawner.ts (performSpawn)
@@ -74,6 +75,7 @@ export interface LifecycleConfig {
   /** OpenCode native binary (docs/20). Optional so hand-built test configs stay valid. */
   opencodeBin?: string
   sockDir: string
+  assessmentDir?: string
   stateDir: string // ~/.iapeer/state/lifecycle
   logDir: string // ~/.iapeer/logs/lifecycle
   /** Where the durable lifecycle DECISION log (lifecycle.log) is written
@@ -129,6 +131,7 @@ export function loadLifecycleConfig(env: NodeJS.ProcessEnv = process.env): Lifec
     opencodeBin: env.IAPEER_OPENCODE_BIN ?? (existsSync(join(home, '.opencode', 'bin', 'opencode')) ? join(home, '.opencode', 'bin', 'opencode') : 'opencode'),
     sockDir: resolveSockDir(env),
     stateDir: join(root, STATE_DIR, 'lifecycle'),
+    assessmentDir: join(root, STATE_DIR, 'iapeer', 'assessment-v1'),
     logDir: join(root, LOGS_DIR, 'lifecycle'),
     eventLogDir: join(root, LOGS_DIR, 'iapeer'),
     bootDeadlineSecs: num(env.IAPEER_BOOT_DEADLINE_SECS, 240),
@@ -1013,6 +1016,7 @@ export function composeFirstMessage(cwd: string, task: string, fresh: boolean, s
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface WakeArgs {
+  assessmentResume?: { ref: string; valid: () => boolean }
   workInput?: boolean
   continuityId?: string
   beforeFirstInput?: () => void
@@ -1153,7 +1157,11 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
   }
 
   const runWake = async (): Promise<WakeResult> => {
-    let reloadResumeRef = args.reloadResumeRef
+    if (args.assessmentResume && (hostSessionAlive(identity, env) || !hasIdleReaped(cfg, identity) ||
+        hasFreshNext(cfg, identity) || hasNewEager(cfg, identity) || hasFailoverFresh(cfg, identity) ||
+        isEphemeralPeer(cwd) || !args.assessmentResume.valid()))
+      return { status: 'FAILED', woke: false, runtime, reason: 'assessment no longer eligible' }
+    let reloadResumeRef = args.assessmentResume?.ref ?? args.reloadResumeRef
     if (args.reloadRequestIds && !pendingReloads(cfg, identity).some(r => args.reloadRequestIds!.includes(r.id))) {
       return { status: 'READY', woke: false, runtime }
     }
@@ -1290,7 +1298,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
           clearIdleReaped(cfg, identity)
           clearFreshNext(cfg, identity)
           appendLifecycleEvent(cfg.eventLogDir, { ev: 'session-continuity', source: 'self-fresh', identity,
-            initiative: 'agent', decision: 'park', result: 'park-consumed', context_tokens: transition.contextTokens ?? 'unknown',
+            initiative: transition.initiative ?? 'agent', decision: 'park', result: 'park-consumed', context_tokens: transition.contextTokens ?? 'unknown',
             session_age_ms: transition.sessionAgeMs ?? 'unknown', since_previous_ms: transition.sincePreviousMs ?? 'unknown',
             transition: transition.id, old: transition.old, new: hostSessionToken(identity, env) ?? undefined, action: 'park-consumed' }, { env })
         } catch { /* a successful first input must not be reported as rejected */ }
@@ -1319,6 +1327,8 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       // Applies to attach, limit-resume, capability exact-resume and ordinary wakes.
       return { status: 'FAILED', woke: false, runtime, reason: 'native session quarantined after provider failover; start a fresh session with new' }
     }
+    if (args.assessmentResume && (!mode.resume || mode.resumeRef !== args.assessmentResume.ref))
+      return { status: 'FAILED', woke: false, runtime, reason: 'assessment requires exact resume' }
     const resume = mode.resume
     const resumeRef = mode.resumeRef
     const fresh = !resume
@@ -1486,6 +1496,9 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
     // crash-loop ring. A FRESH wake starts a new lineage → drop the old topic set; a RESUME
     // keeps accumulating. The wake's own topic joins the set (no-op if empty). resolveWakeMode
     // already read the OLD set above, so mutating here is safe. Best-effort.
+    if (!mode.resume && cfg.assessmentDir && assessmentEnabled(cfg.assessmentDir)) {
+      try { saveAssessment(cfg.assessmentDir,'refreshed/'+identity,Date.now()) } catch { /* never fail a wake */ }
+    }
     if (!mode.resume) resetTopics(cfg, identity)
     addTopic(cfg, identity, args.topic?.trim() ?? '')
     trimDeaths(cfg, identity, cfg.crashLoopWindowSecs, Date.now())
@@ -1554,6 +1567,7 @@ export interface SuperviseOutcome {
 }
 
 export interface SuperviseDeps {
+  beforeSleep?: (s: SessionState, idleFrom: number, reap: () => SuperviseOutcome) => boolean
   env?: NodeJS.ProcessEnv
   nowMs?: number
   /** IDLE-proxy seam (default: the runtime adapter's `lastTurnMtime` = content-ts of the last meaningful
@@ -1577,6 +1591,7 @@ export interface SuperviseDeps {
 
 /** Resolved per-tick context threaded into superviseOnePeer (deps already defaulted by superviseTick). */
 interface SuperviseCtx {
+  beforeSleep?: SuperviseDeps['beforeSleep']
   cfg: LifecycleConfig
   env: NodeJS.ProcessEnv
   nowMs: number
@@ -1723,6 +1738,11 @@ function superviseOnePeer(s: SessionState, ctx: SuperviseCtx): SuperviseOutcome 
   // idleSecs (codex acks BEFORE it writes the turn record) would otherwise be reaped out from under the
   // just-delivered message before lt catches up — a silent loss behind ok:true. lastDelivered only ever
   // RAISES the floor (a delivery is activity), so it can never keep a genuinely idle session alive.
+  if (cfg.assessmentDir && assessmentEnabled(cfg.assessmentDir)) {
+    const service = readAssessment<{ hosting:string; until:number; from:number }>(cfg.assessmentDir,'idle/'+s.identity)
+    if (service && service.hosting === hostSessionToken(s.identity,env,cfg.supervisorRunDir) && lt <= service.until)
+      lt = service.from
+  }
   const mt = Math.max(lt, s.wokeAt, childMt, readLastDelivered(cfg, s.identity))
   const ageSecs = Math.floor((nowMs - mt) / 1000)
   // wake_policy:ephemeral M2 — die-after-reply: an ARMED ephemeral session (the
@@ -1785,6 +1805,14 @@ function superviseOnePeer(s: SessionState, ctx: SuperviseCtx): SuperviseOutcome 
       if (verbose || !limitHoldTraced.has(key)) trace({ identity: s.identity, action: 'alive', age: `${ageSecs}s`, outcome: 'limit-hold', resets: new Date(held.resetsAtMs).toISOString() })
       limitHoldTraced.add(key)
       return { identity: s.identity, action: 'alive', reason: `limit hold until ${new Date(held.resetsAtMs).toISOString()}` }
+    }
+    if (!ephemeral && assessmentEnabled(cfg.assessmentDir)) {
+      // Synchronous heal-at-wake must not race the daemon's async before-sleep
+      // pass. The continuation recomputes all safety gates and idle evidence.
+      if (ctx.beforeSleep?.(s, Math.floor(mt), () => superviseOnePeer(s,
+          { ...ctx, nowMs: Date.now(), beforeSleep: () => false })) ?? true)
+        return { identity: s.identity, action: 'alive', reason: 'awaiting daemon idle decision' }
+      if (activeFor(cfg, s.identity)) return { identity: s.identity, action: 'alive', reason: 'assessment in progress' }
     }
     // THE ONLY place .idle-reaped is written: this is the one death the daemon
     // INITIATES. Its presence on the next wake = the session was parked cleanly =
@@ -1859,7 +1887,7 @@ export function superviseTick(cfg: LifecycleConfig, deps: SuperviseDeps = {}): S
     })
   }
   const out: SuperviseOutcome[] = []
-  const ctx: SuperviseCtx = { cfg, env, nowMs, lastTurnMt, childActivityMt, isAlive, isReady, kill, verbose, trace }
+  const ctx: SuperviseCtx = { beforeSleep: deps.beforeSleep, cfg, env, nowMs, lastTurnMt, childActivityMt, isAlive, isReady, kill, verbose, trace }
   for (const s of readSessionStates(cfg)) {
     // Per-peer ISOLATION: a throw while evaluating ONE peer must NOT abort the whole sweep — that is
     // the silent fleet-wide reap-outage class (one malformed peer-state and NO peer gets reaped, the

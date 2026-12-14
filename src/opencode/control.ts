@@ -11,6 +11,7 @@ export interface OpencodeInputRef {
 
 export type OpencodeControlRequest =
   | { op: 'ping' }
+  | { op: 'assess'; token: string; text: string }
   | { op: 'deliver'; text: string; input?: OpencodeInputRef }
   | { op: 'allocateInput'; launchID: string }
   | { op: 'interrupt' }
@@ -22,6 +23,8 @@ export type OpencodeControlRequest =
   | { op: 'releaseReload'; token: string }
 
 export interface OpencodeControlResponse {
+  terminalMs?: number
+  userMs?: number
   contextTokens?: number
   sessionStartedMs?: number
   lastUserID?: string

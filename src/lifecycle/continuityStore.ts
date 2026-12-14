@@ -18,6 +18,8 @@ export interface Continuity {
   parkedFirstText?: string
   parkedFirstTopic?: string
   createdAt: number
+  initiative?: 'night' | 'before-sleep'
+  assessmentId?: string
   contextTokens?: number
   sessionAgeMs?: number
   previousRefreshMs?: number
