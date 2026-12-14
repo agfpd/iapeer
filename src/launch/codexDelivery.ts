@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { pidStartToken } from '../supervisor/paths.ts'
 import { acceptancePath, writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot } from './acceptanceStore.ts'
 import { spawnSync } from 'node:child_process'
-import { codexInputReady } from './codexReadiness.ts'
+import { codexInputObstacle } from './codexReadiness.ts'
 
 export interface CodexInputState { text: string; composerOccupied: boolean }
 const normalize = (s: string) => s.replace(/\r/g, '').trim()
@@ -95,6 +95,7 @@ function ownDraft(state: CodexInputState, message: string): boolean {
 }
 
 export interface CodexDeliveryIO {
+  inputWait?: (stats: NonNullable<AcceptanceRecord['inputWait']>) => void
   beforeSend?: () => void
   state: () => Promise<CodexInputState | null>
   send: () => Promise<DeliverResult>
@@ -110,11 +111,39 @@ export interface CodexDeliveryIO {
 
 export async function confirmCodexDelivery(message: string, io: CodexDeliveryIO): Promise<DeliverResult> {
   const now = io.now ?? (() => performance.now()), sleep = io.sleep ?? (ms => Bun.sleep(ms))
-  const before = await io.state()
-  const blocked = before && codexDeliveryBlocker(before.text)
-  if (blocked) return { ok: false, error: blocked }
-  if (!before || !codexInputReady(before.text)) return { ok: false, error: 'Codex input surface not ready before paste' }
-  if (!io.sameHost()) return { ok: false, error: 'Codex hosting changed before delivery' }
+  // The host snapshot itself can time out (1.5 s). Re-read in this serialized
+  // delivery only; never retry the transaction or move a paste to another host.
+  const started = now(), until = started + 6000
+  let first = '', firstMs = 0, captures = 0
+  const report = (last: string) => {
+    const elapsedMs = Math.round(now() - started)
+    io.inputWait?.({ first, last, captures, firstMs, elapsedMs })
+    return `first=${first} firstMs=${firstMs} last=${last} captures=${captures} elapsedMs=${elapsedMs}`
+  }
+  const refuse = (cause: string, reason = 'Codex input surface not ready before paste') =>
+    ({ ok: false, inputStarted: false as const, error: `${reason} (${report(cause)})` })
+  for (;;) {
+    if (captures && !io.sameHost()) return refuse('hosting-changed', 'Codex hosting changed before delivery')
+    const before = await io.state()
+    captures++
+    const blocked = before && codexDeliveryBlocker(before.text)
+    const cause = !before ? 'no-snapshot' : blocked ? 'read-only' : before.composerOccupied ? 'occupied'
+      : codexInputObstacle(before.text)
+    if (captures === 1) { first = cause ?? 'ready'; firstMs = Math.round(now() - started) }
+    if (!io.sameHost()) return refuse('hosting-changed', 'Codex hosting changed before delivery')
+    if (blocked) return refuse('read-only', blocked)
+    if (cause === 'occupied' || cause === 'continue-modal' || cause === 'selection') return refuse(cause)
+    if (!cause) {
+      if (captures > 1) report('ready')
+      break
+    }
+    if (now() >= until) return refuse(cause)
+    // captureHostState itself briefly sets .attached via same-size resize.
+    // Let that capture disconnect before deciding whether a viewer remains.
+    await sleep(150)
+    if (io.attached()) return refuse('attached')
+    if (now() >= until) return refuse(cause)
+  }
   io.beforeSend?.()
   const sent = await io.send()
   if (!sent.ok && sent.inputStarted === false) return sent
@@ -128,6 +157,7 @@ export async function confirmCodexDelivery(message: string, io: CodexDeliveryIO)
     const blocker = state && codexDeliveryBlocker(state.text)
     // Input may have been accepted while capture awaited its snapshot; always reconcile again
     // before interpreting a blocker or the deadline (the −0.8s production false failure).
+    if (!io.sameHost()) return { ok: true, acceptance: 'pending', error: 'Codex hosting changed during capture' }
     if (io.landed()) return { ok: true }
     if (blocker) return { ok: true, acceptance: 'pending', error: blocker }
     if (state && io.submitted() && codexQueueCarries(state, message)) return { ok: true }
@@ -146,8 +176,14 @@ export async function confirmCodexDelivery(message: string, io: CodexDeliveryIO)
 export async function deliverCodexToHost(runDir: string, identity: string, message: string, env: NodeJS.ProcessEnv, deliveryOrigin?: DeliveryOrigin, valid?: () => boolean): Promise<DeliverResult> {
   let record: AcceptanceRecord | undefined
   try {
-    const spec = JSON.parse(readFileSync(servePath(runDir, identity), 'utf8'))
     const token = readFileSync(pidPath(runDir, identity), 'utf8')
+    const spec = JSON.parse(readFileSync(servePath(runDir, identity), 'utf8'))
+    const sameHost = () => { try { return readFileSync(pidPath(runDir, identity), 'utf8') === token } catch { return false } }
+    const attached = () => existsSync(join(runDir, `${identity}.attached`))
+    // An already attached viewer with an empty composer is supported by
+    // normal delivery. Never extend that permission across a deferred paste.
+    const initiallyAttached = attached()
+    const safeInput = () => sameHost() && (!attached() || (initiallyAttached && !record?.inputWait))
     const home = spec.env?.CODEX_HOME || env.CODEX_HOME || (spec.env?.HOME || env.HOME ? join(spec.env?.HOME || env.HOME, '.codex') : undefined)
     if (!home || typeof spec.cwd !== 'string') return { ok: false, error: 'Codex receipt paths unavailable' }
     // On the first native submit use the router's original delivery ID. On a
@@ -169,14 +205,14 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
     writeAcceptance(runDir, record)
     const result = await confirmCodexDelivery(message, {
       ...receipt,
+      inputWait: stats => { record!.inputWait = stats },
       beforeSend: () => { record!.status = 'sending'; writeAcceptance(runDir, record!) },
       state: () => captureHostState(runDir, identity),
-      send: () => deliverToHost(runDir, identity, message, { valid: () =>
+      send: () => deliverToHost(runDir, identity, message, { canSubmit: safeInput, valid: () =>
         (!deliveryOrigin?.untilMs || Date.now() < deliveryOrigin.untilMs) &&
-        (deliveryOrigin?.origin !== 'notifier.monitor' || !!valid) && (!valid || valid()) }),
-      resubmit: () => sendControlToHost(runDir, identity, [Buffer.from('\r')]),
-      sameHost: () => { try { return readFileSync(pidPath(runDir, identity), 'utf8') === token } catch { return false } },
-      attached: () => existsSync(join(runDir, `${identity}.attached`)),
+        (deliveryOrigin?.origin !== 'notifier.monitor' || !!valid) && (!valid || valid()) && safeInput() }),
+      resubmit: () => sendControlToHost(runDir, identity, [Buffer.from('\r')], { valid: () => sameHost() && !attached() }),
+      sameHost, attached,
     })
     record.status = result.acceptance === 'pending' ? 'pending' : result.ok ? 'delivered' : 'rejected'
     record.managed = result.acceptance === 'pending'

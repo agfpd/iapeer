@@ -11,7 +11,7 @@ function io(): CodexDeliveryIO & { sends: number; retries: number } {
   let time = 0
   const x = {
     sends: 0, retries: 0,
-    state: async () => ({ text: `› [Pasted Content ${[...message].length} chars]`, composerOccupied: true }),
+    state: async () => x.sends === 0 ? { text: '› Ask Codex to do anything', composerOccupied: false } : ({ text: `› [Pasted Content ${[...message].length} chars]`, composerOccupied: true }),
     send: async () => { x.sends++; return { ok: true } },
     resubmit: async () => { x.retries++; return { ok: true } },
     landed: () => false, submitted: () => false, sameHost: () => true, attached: () => false,
@@ -58,7 +58,7 @@ describe('Codex acceptance, not socket ACK', () => {
       { ...queued, text: queued.text.replace('sender', 'somebody-else') },
       { ...queued, composerOccupied: true },
     ]) {
-      const x = io(); x.state = async () => state; x.submitted = () => true
+      const x = io(); x.state = async () => x.sends ? state : queued; x.submitted = () => true
       expect((await confirmCodexDelivery(message, x)).acceptance).toBe('pending')
     }
   })
@@ -111,5 +111,67 @@ describe('Codex acceptance, not socket ACK', () => {
       writeFileSync(join(sessions, 'rollout-new.jsonl'), meta + user)
       expect(b.landed()).toBe(true)
     } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+describe('Codex pre-paste observation is not a send retry', () => {
+  const ready = { text: '› Ask Codex to do anything', composerOccupied: false }
+  test('miss and redraw recover under one send boundary with timing evidence', async () => {
+    const x = io()
+    let calls = 0, boundaries = 0
+    let trace: unknown
+    x.state = async () => {
+      if (++calls === 1) { await x.sleep!(1500); return null }
+      return calls === 2 ? { ...ready, text: 'Working…' } : ready
+    }
+    x.beforeSend = () => { boundaries++ }
+    x.inputWait = stats => { trace = stats }
+    x.landed = () => x.sends === 1
+    expect(await confirmCodexDelivery(message, x)).toEqual({ ok: true })
+    expect(trace).toEqual({ first: 'no-snapshot', last: 'ready', captures: 3, firstMs: 1500, elapsedMs: 1800 })
+    expect([boundaries, x.sends]).toEqual([1, 1])
+  })
+  test('protected input is terminal even during recovery', async () => {
+    for (const state of [
+      { text: '› MY DRAFT', composerOccupied: true },
+      { ...ready, text: '› 1. Yes' },
+      { ...ready, text: 'Press enter to continue' },
+      { ...ready, text: locked },
+    ]) {
+      const x = io()
+      let reads = 0
+      x.state = async () => [null, state, ready][reads++] ?? null
+      expect((await confirmCodexDelivery(message, x)).inputStarted).toBe(false)
+      expect([reads, x.sends, x.retries]).toEqual([2, 0, 0])
+    }
+  })
+  test('host replaced during capture or attachment during wait: no transfer', async () => {
+    for (const attached of [false, true]) {
+      const x = io()
+      let reads = 0
+      x.state = async () => ++reads === 1 ? null : ready
+      x.attached = () => attached
+      x.sameHost = () => reads < 2
+      expect((await confirmCodexDelivery(message, x)).inputStarted).toBe(false)
+      expect([reads, x.sends]).toEqual([attached ? 1 : 2, 0])
+    }
+  })
+  test('partial write after recovery never re-enters send', async () => {
+    const x = io()
+    let reads = 0
+    x.state = async () => ++reads === 1 ? null : ready
+    x.send = async () => { x.sends++; return { ok: false, error: 'ACK lost' } }
+    expect((await confirmCodexDelivery(message, x)).acceptance).toBe('pending')
+    expect([reads, x.sends, x.retries]).toEqual([2, 1, 0])
+  })
+  test('persistent missing snapshot and non-ready surface are distinguished, bounded and never pasted', async () => {
+    for (const text of [null, 'Working…', 'loading']) {
+      const x = io()
+      x.state = async () => text ? { ...ready, text } : null
+      const result = await confirmCodexDelivery(message, x)
+      expect(result.error).toContain('last=' + (text === null ? 'no-snapshot' : text === 'loading' ? 'bootstrap' : 'no-composer'))
+      expect(x.now!()).toBe(6000)
+      expect(x.sends).toBe(0)
+    }
   })
 })

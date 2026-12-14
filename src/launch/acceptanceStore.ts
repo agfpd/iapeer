@@ -21,6 +21,7 @@ export interface AcceptanceRecord {
   home: string
   cwd: string
   message: string
+  inputWait?: { first: string; last: string; captures: number; firstMs: number; elapsedMs: number }
   snapshot: ReceiptSnapshot
   createdAt: number
   updatedAt: number

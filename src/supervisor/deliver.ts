@@ -49,7 +49,7 @@ export async function deliverToHost(
   runDir: string,
   session: string,
   message: string,
-  opts: { submitDelayMs?: number; valid?: () => boolean } = {},
+  opts: { submitDelayMs?: number; canSubmit?: () => boolean; valid?: () => boolean } = {},
 ): Promise<DeliverResult> {
   const sock = sockPath(runDir, session)
   if (!existsSync(sock)) return { ok: false, inputStarted: false, error: `no supervisor socket for "${session}"` }
@@ -84,6 +84,7 @@ export async function deliverToHost(
     const pasteError = await ack.wait()
     if (pasteError) return { ok: false, error: pasteError }
     await sleep(opts.submitDelayMs ?? 300)
+    if (opts.canSubmit && !opts.canSubmit()) return { ok: false, error: 'input ownership changed after paste' }
     if (!writer.send(frame(FRAME_DATA, Buffer.from('\r', 'utf8')))) return { ok: false, error: 'socket dead during submit' }
     if (!(await drainFully(writer))) return { ok: false, error: 'submit not fully flushed (socket stalled)' }
     const submitError = await ack.wait()
@@ -120,7 +121,7 @@ export async function sendControlToHost(
   runDir: string,
   session: string,
   chunks: Buffer[],
-  opts: { stepDelayMs?: number } = {},
+  opts: { stepDelayMs?: number; valid?: () => boolean } = {},
 ): Promise<DeliverResult> {
   const sock = sockPath(runDir, session)
   if (!existsSync(sock)) return { ok: false, error: `no supervisor socket for "${session}"` }
@@ -135,6 +136,7 @@ export async function sendControlToHost(
     const c = conn
     writer = new BackpressureWriter(b => c.write(b))
     for (const chunk of chunks) {
+      if (opts.valid && !opts.valid()) return { ok: false, error: 'control gate closed' }
       if (!writer.send(frame(FRAME_DATA, chunk))) return { ok: false, error: 'socket dead during control send' }
       if (!(await drainFully(writer))) return { ok: false, error: 'control not fully flushed (socket stalled)' }
       const error = await ack.wait()
