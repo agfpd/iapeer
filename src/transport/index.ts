@@ -1608,7 +1608,7 @@ type AgentRuntimeSelection = { runtime?: string; eligible: boolean; guard?: () =
 
 export interface RouteDeps {
   /** Cross-process custody gate for a normal agent endpoint. */
-  continuityGate?: (identity: string, work: boolean, route: () => Promise<Result<RouteResult>>) => Promise<Result<RouteResult>>
+  continuityGate?: (identity: string, work: boolean, route: () => Promise<Result<RouteResult>>, external?: boolean) => Promise<Result<RouteResult>>
   /** cfg-bound provider selector. Does not treat timeouts as provider failures. */
   selectAgentRuntime?: (peer: PeerRecord, runtime: string | undefined, caller: ResolvedCaller) => Result<AgentRuntimeSelection> | Promise<Result<AgentRuntimeSelection>>
   /** Internal transfer preserves automatic routing provenance without exposing a tool flag. */
@@ -2231,7 +2231,7 @@ async function routeSendInner(
 
   const workInput = caller.runtime !== 'core' && !deps.coreNotice && !deps.wakeContinueWork
   const route = () => deliverRouted(peer)
-  return deps.continuityGate ? deps.continuityGate(buildProcessAddress(runtime ?? peer.runtime, personality), workInput, route) : route()
+  return deps.continuityGate ? deps.continuityGate(buildProcessAddress(runtime ?? peer.runtime, personality), workInput, route, caller.personality !== personality) : route()
 
   async function deliverRouted(peer: PeerRecord): Promise<Result<RouteResult>> {
     const nativeWindowStartMs = Date.now()

@@ -147,3 +147,57 @@ model stub. For an ACK-cut contrast, use a separate test binary whose sole
 change is to withhold the continuation deliver reply after `await persisted`;
 pass `--ack-cut` after the Web CLI argument. The stand restarts the daemon while
 `sending` is durable and checks that the new native input occurs only once.
+
+## Autonomous decisions (stage 2; not enabled by installing these docs)
+
+No scheduler, mandatory review, memory format, or new agent tool. At activation
+the host operator can add the following **verbatim goal** to the global
+`~/.iapeer/IAPEER.md` (layer 2). The command reference below is separate;
+it can travel in a global `fragments/*.md` (layer 5). Neither file is written
+by this change. Both are composed at launch, not injected into a live turn.
+
+> Поддерживай естественную непрерывность общения и работы независимо от границ сессий. Самостоятельно распоряжайся своим контекстом и памятью. Обновляй сессию, когда это принесёт существенную пользу дальнейшей работе. Учитывай ценность накопленного контекста и стоимость его восстановления. Смена сессии должна оставаться незаметной для собеседника.
+
+Command reference for agents:
+
+> Чтобы закрыть сессию до следующего рабочего входа, используй `iapeer self-fresh --on-next-input` последним действием. В текущем ходе парковка может дождаться его завершения и отмениться при новом входе. Чтобы сразу продолжить в свежей сессии, используй `iapeer self-fresh --message '…'` с разовым текстом продолжения. При отказе оставайся в текущей сессии; вызов без флагов не заменяет эти режимы.
+
+The CLI needs the supervisor's generation in `IAPEER_HOST_TOKEN` and a matching
+fence. A pre-0.4.173 hosting cannot acquire these by upgrading the daemon.
+The stage-2 supervisor also supplies child-bound native metrics and, for
+deferred park, the Codex rollout or OpenCode last user ID. Missing evidence is
+not inferred from a neighbouring transcript. Older hosts gain these capabilities
+on their next natural launch.
+
+A park from inside one proven started work input is a **conditional intent**.
+Waiting for the tool caller's own native completion before returning from the
+CLI would deadlock. Instead the daemon returns after accepting the intent,
+without claiming the input or holding a fence. For up to 60 seconds it waits
+for positive completion evidence. Before committing it reacquires both locks
+and the native fence, checks the same hosting, input sequence and transcript
+(OpenCode: launch, session and last user message), and repeats the normal
+eligibility, approval and custody checks. Changed input, ambiguous evidence,
+timeout or daemon death before commitment leaves no durable park authorization.
+After commitment normal durable recovery applies. A quiet park remains immediate.
+There is no general permission to retire an unfinished work input.
+
+A delivered continuation cannot itself authorize a further immediate
+continuation. This guard survives daemon restarts. A new external routed work
+delivery or a distinct proven started work input breaks the chain; a maintenance
+notice, self-send or a mere queue acknowledgement does not. No cooldown or
+per-day limit. The legacy no-argument command is unchanged.
+
+Read `ev=session-continuity` in lifecycle.log by transition ID, **not** by
+counting rows. `source=self-fresh` names the mechanism. `initiative=agent`
+is the only producer here; `night` and `before-sleep` are reserved for later
+daemon-owned evaluations, not agent-supplied flags. `decision=park|continue`
+records the choice; `result` records its progress or outcome, including
+`awaiting-turn-end`, `park-cancelled`, `loop-blocked`, `parked` and `delivered`.
+An unrequested decision to stay is not observable and requires no acknowledgement.
+`session_age_ms` is based on the native session start, not `old_age_ms`
+(hosting age). `since_previous_ms` measures between committed requests for
+this endpoint, skipping cancelled attempts. `context_tokens` is the latest
+native call footprint, not cumulative spend: Codex last usage total, Claude
+input including cache plus output, OpenCode input/cache/output/reasoning.
+It is a sampled value, not a live tokenizer or a scheduling signal. Missing
+samples are `unknown`, not zero. No continuation text is logged.

@@ -30,7 +30,7 @@ import {
 } from './protocol.ts'
 import { formatEventLine } from '../storage/rotatelog.ts'
 import { attachedPath, geometryPath, inputProtocolPath, pidPath, pidStartToken, servePath, sockPath, writeGeometry, writePidFile } from './paths.ts'
-import { claudeNativeSession, nativeIdle } from './nativeIdle.ts'
+import { claudeNativeSession, codexNativeSession, nativeMetrics, nativeIdle } from './nativeIdle.ts'
 import { opencodeControl } from '../opencode/control.ts'
 import { continuityRetirementPath, type ReloadReply } from './reload.ts'
 import { writeFileAtomic } from '../storage/index.ts'
@@ -611,6 +611,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
                 return
               }
               lease.ready = { ok: true, inputSeq, hosting: `host:${readFileSync(pid, 'utf8').trim()}`,
+                contextTokens: r.contextTokens, sessionStartedMs: r.sessionStartedMs, lastUserID: r.lastUserID,
                 nativeCursor: { launchID, sessionID: r.sessionID, revision: r.inputRevision, outstandingID: r.outstandingID } }
               reply(lease.ready)
             }).catch(() => { if (fence === lease) { reply({ ok: false, error: 'OpenCode continuity fence failed' }); releaseFence() } })
@@ -622,8 +623,9 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
             return
           }
           lease.selfFresh = true
+          const nativeFile = (runtime === 'claude' ? claudeNativeSession : codexNativeSession)(child.pid, opts.cwd ?? runDir, env)?.file
           lease.ready = { ok: true, inputSeq, hosting: `host:${readFileSync(pid, 'utf8').trim()}`,
-            nativeFile: runtime === 'claude' ? claudeNativeSession(child.pid, opts.cwd ?? runDir, env)?.file : undefined }
+            nativeFile, ...nativeMetrics(runtime, nativeFile) }
           reply(lease.ready)
           return
         }

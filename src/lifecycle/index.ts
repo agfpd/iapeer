@@ -1290,6 +1290,8 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
           clearIdleReaped(cfg, identity)
           clearFreshNext(cfg, identity)
           appendLifecycleEvent(cfg.eventLogDir, { ev: 'session-continuity', source: 'self-fresh', identity,
+            initiative: 'agent', decision: 'park', result: 'park-consumed', context_tokens: transition.contextTokens ?? 'unknown',
+            session_age_ms: transition.sessionAgeMs ?? 'unknown', since_previous_ms: transition.sincePreviousMs ?? 'unknown',
             transition: transition.id, old: transition.old, new: hostSessionToken(identity, env) ?? undefined, action: 'park-consumed' }, { env })
         } catch { /* a successful first input must not be reported as rejected */ }
       }

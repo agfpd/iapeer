@@ -149,6 +149,7 @@ async function server(input) {
   }
 
   // ── session: exactly one per identity ──────────────────────────────────────
+  let sessionStartedMs, contextTokens, lastUserID
   let ensuring
   async function ensureSession() {
     if (state.sessionID) return state.sessionID
@@ -212,7 +213,7 @@ async function server(input) {
     return state.status === 'busy' && unsettledInputs.size === 1 && startedInputs.has(active)
   }
   function continuitySnapshot(continuation) {
-    return { ok: true, launchID, sessionID: state.sessionID, lastEventSeq: state.lastEventSeq, inputRevision,
+    return { ok: true, launchID, sessionID: state.sessionID, lastEventSeq: state.lastEventSeq, inputRevision, sessionStartedMs, contextTokens, lastUserID,
       ...(continuation ? { outstandingID: [...unsettledInputs][0] } : {}) }
   }
   async function handle(req) {
@@ -461,6 +462,7 @@ async function server(input) {
       const sessionID = await ensureSession()
       const got = await client.session.get({ path: { id: sessionID } })
       if (!got.data) throw new Error('session ' + sessionID + ' not found: ' + JSON.stringify(got.error ?? null))
+      sessionStartedMs = got.data.time?.created
       if (resumed) {
         const hist = await client.session.messages({ path: { id: sessionID } }).catch(() => null)
         for (const m of (hist && hist.data) || []) noteModel(m && m.info)
@@ -490,6 +492,7 @@ async function server(input) {
       }
       // 1.19.3 awaits this hook before persisting a native user message.
       // Track the pre-persist gap, not just session.status or a later event.
+      lastUserID = output.message.id
       unsettledInputs.add(output.message.id)
       inputRevision++
     },
@@ -500,6 +503,11 @@ async function server(input) {
       const sessionID = sessionOf(type, p)
       if (type === 'message.updated' && p && sessionID === state.sessionID) noteModel(p.info)
       if (type === 'message.updated' && p && sessionID === state.sessionID) {
+        if (p.info?.role === 'assistant' && p.info.time?.completed) {
+          const t = p.info.tokens
+          const parts = [t?.input, t?.cache?.read, t?.cache?.write, t?.output, t?.reasoning]
+          contextTokens = parts.every(n => Number.isSafeInteger(n) && n >= 0) ? parts.reduce((a,b) => a+b, 0) || undefined : undefined
+        }
         if (p.info?.role === 'user') lastNativeUserAt = Math.max(lastNativeUserAt, p.info.time?.created ?? 0)
         if (p.info?.role === 'assistant' && unsettledInputs.has(p.info.parentID)) startedInputs.add(p.info.parentID)
         if (p.info?.role === 'assistant' && p.info.time?.completed && ['stop', 'length', 'content-filter'].includes(p.info.finish)) {
@@ -529,7 +537,7 @@ async function server(input) {
         if (beforeStatus !== state.status) inputRevision++
       }
       journal(type, p, event.id ?? null, sessionID)
-      if (type === 'session.compacted' && sessionID === state.sessionID) compactedAfter = seq
+      if (type === 'session.compacted' && sessionID === state.sessionID) { compactedAfter = seq; contextTokens = undefined }
       writeState()
       const expected = waiters.get(type === 'message.updated' ? p?.info?.id : p?.part?.messageID)
       if (expected?.sessionID === sessionID) {

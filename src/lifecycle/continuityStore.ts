@@ -18,6 +18,11 @@ export interface Continuity {
   parkedFirstText?: string
   parkedFirstTopic?: string
   createdAt: number
+  contextTokens?: number
+  sessionAgeMs?: number
+  previousRefreshMs?: number
+  previousChain?: boolean
+  workSinceDelivery?: boolean
   oldAgeMs?: number
   sincePreviousMs?: number
   phase: 'closing' | 'parked' | 'ready' | 'blocked' | 'sending' | 'delivered' | 'uncertain' | 'cancelled'

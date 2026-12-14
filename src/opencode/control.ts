@@ -22,6 +22,9 @@ export type OpencodeControlRequest =
   | { op: 'releaseReload'; token: string }
 
 export interface OpencodeControlResponse {
+  contextTokens?: number
+  sessionStartedMs?: number
+  lastUserID?: string
   ok: boolean
   error?: string
   identity?: string

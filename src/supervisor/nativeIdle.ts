@@ -69,19 +69,62 @@ export function nativeIdle(args: { runtime: string; childPid: number; cwd: strin
       return { ok: true, resumeRef: s.sessionId }
     }
     if (runtime === 'codex') {
-      const base = canonical(env.CODEX_HOME || join(env.HOME!, '.codex'))
-      // The runtime holds its own rollout open. Neither APFS iteration order nor mtime identifies
-      // that rollout safely. No open rollout / several rollouts -> no destructive action.
-      const r = spawnSync('/usr/sbin/lsof', ['-Fn', '-a', '-p', String(childPid)], { encoding: 'utf8', timeout: 1000 })
-      const files = [...new Set((r.stdout ?? '').split('\n').filter(l => l.startsWith(`n${join(base, 'sessions')}/`) && l.endsWith('.jsonl')).map(l => l.slice(1)))]
-      if (files.length !== 1) return pending('current Codex rollout is not uniquely identifiable')
-      const meta = JSON.parse(readFirstLine(files[0]!) ?? '{}')
-      if (meta.type !== 'session_meta' || typeof meta.payload?.cwd !== 'string' || canonical(meta.payload.cwd) !== canonical(cwd) || typeof meta.payload?.id !== 'string') return pending('Codex rollout identity is unknown')
-      const slice = readSessionSlices(files[0]!, 1024 * 1024)
+      const session = codexNativeSession(childPid, cwd, env)
+      if (!session) return pending('current Codex rollout is not uniquely identifiable')
+      const { file, meta } = session
+      const slice = readSessionSlices(file, 1024 * 1024)
       const turn = strictCodexIdle(slice?.tail ?? '')
       if (!turn.idle || turn.at < lastInputAt || turn.userAt < lastInputAt) return pending('native Codex turn is busy or has unrecorded input')
       return { ok: true, resumeRef: meta.payload.id }
     }
     return pending(`no native idle gate for ${runtime}`)
   } catch { return pending('native idle evidence is unavailable') }
+}
+
+export function codexNativeSession(childPid: number, cwd: string, env: NodeJS.ProcessEnv) {
+  try {
+    const base = canonical(env.CODEX_HOME || join(env.HOME!, '.codex'))
+    // The runtime holds its own rollout open. Neither APFS iteration order nor mtime identifies
+    // that rollout safely. No open rollout / several rollouts -> no destructive action.
+    const r = spawnSync('/usr/sbin/lsof', ['-Fn', '-a', '-p', String(childPid)], { encoding: 'utf8', timeout: 1000 })
+    const files = [...new Set((r.stdout ?? '').split('\n').filter(l => l.startsWith(`n${join(base, 'sessions')}/`) && l.endsWith('.jsonl')).map(l => l.slice(1)))]
+    if (files.length !== 1) return
+    const meta = JSON.parse(readFirstLine(files[0]!) ?? '{}')
+    if (meta.type !== 'session_meta' || typeof meta.payload?.cwd !== 'string' || canonical(meta.payload.cwd) !== canonical(cwd) || typeof meta.payload?.id !== 'string') return
+    return { file: files[0]!, meta }
+  } catch { return undefined }
+}
+
+// Per-call native footprint, never the cumulative billing counter. An unreadable
+// snapshot or compaction invalidates an older sample rather than guessing.
+export function contextSample(runtime: string, tail: string): number | undefined {
+  for (const line of tail.split('\n').reverse()) {
+    if (!line.trim()) continue
+    try {
+      const row = JSON.parse(line)
+      if (runtime === 'codex') {
+        if (row.type === 'compacted' || row.payload?.type === 'context_compacted') return
+        if (row.type !== 'event_msg' || row.payload?.type !== 'token_count') continue
+        const n = row.payload.info?.last_token_usage?.total_tokens
+        return Number.isSafeInteger(n) && n > 0 ? n : undefined
+      }
+      if (row.isSidechain) continue
+      if (row.subtype === 'compact_boundary' || row.isCompactSummary) return
+      if (row.type !== 'assistant') continue
+      const u = row.message?.usage
+      const parts = [u?.input_tokens, u?.cache_read_input_tokens ?? 0, u?.cache_creation_input_tokens ?? 0, u?.output_tokens]
+      if (!parts.every(n => Number.isSafeInteger(n) && n >= 0)) return
+      return parts.reduce((a,b) => a+b, 0) || undefined
+    } catch { return }
+  }
+}
+
+export function nativeMetrics(runtime: string, file?: string) {
+  if (!file) return {}
+  try {
+    const head = JSON.parse(readFirstLine(file) ?? '{}')
+    const start = Date.parse(head.payload?.timestamp ?? head.timestamp)
+    return { sessionStartedMs: Number.isFinite(start) ? start : undefined,
+      contextTokens: contextSample(runtime, readSessionSlices(file, 1024 * 1024)?.tail ?? '') }
+  } catch { return {} }
 }

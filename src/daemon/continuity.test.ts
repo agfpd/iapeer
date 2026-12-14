@@ -37,7 +37,7 @@ process.stdin.on('data', chunk => {
   buffer = buffer.slice(m.index + m[0].length)
   const content = m[1]
   line({type:'user',message:{role:'user',content}})
-  line({type:'assistant',message:{role:'assistant',content:'proof',stop_reason:content.includes('UNFINISHED')?'tool_use':'end_turn'}})
+  line({type:'assistant',message:{role:'assistant',model:'fixture',usage:{input_tokens:40,output_tokens:2},content:'proof',stop_reason:content.includes('UNFINISHED')?'tool_use':'end_turn'}})
 })
 `
 async function until<T>(probe: () => T, ms = 10000): Promise<NonNullable<T>> {
@@ -107,10 +107,40 @@ test('continuity: park, CLI and MCP ingress, bound original, persistence, no rep
     expect((await maintenance('MUST_NOT_WAKE')).ok).toBe(false)
     expect(token()).toBeNull()
     expect((await sendMessage({ env, from: 'telegram-owner', target: personality, message: 'AFTER_PARK' })).ok).toBe(true)
-    const second = token()!
+    let second = token()!
     expect(second).not.toBe(old)
     expect(logs().flat().filter(user).map(r => r.message.content)).toEqual([expect.stringContaining('AFTER_PARK')])
 
+    const log = () => readFileSync(join(cfg.eventLogDir!, 'lifecycle.log'), 'utf8')
+    const finish = async () => {
+      const lease = await fenceHost(cfg.supervisorRunDir!, identity, true)
+      try {
+        writeFileSync(lease.ready.nativeFile!, JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(),
+          message: { model: 'fixture', stop_reason: 'end_turn', usage: { input_tokens: 40, output_tokens: 2 } } }) + '\n', { flag: 'a' })
+      } finally { lease.close() }
+      await Bun.sleep(50)
+    }
+    const work = (message: string) => sendMessage({ env, from: 'telegram-owner', target: personality, message })
+    expect((await work('PARK_UNFINISHED')).ok).toBe(true)
+    expect(await cli(second, '--on-next-input')).toMatchObject({ code: 0 })
+    expect(token()).toBe(second)
+    expect(log()).toContain('action=awaiting-turn-end')
+    expect((await work('ARRIVAL_DURING_WAIT')).ok).toBe(true)
+    await until(() => log().includes('action=park-cancelled'))
+    expect(token()).toBe(second)
+    expect((await work('ANOTHER_UNFINISHED')).ok).toBe(true)
+    expect(await cli(second, '--on-next-input')).toMatchObject({ code: 0 })
+    await finish()
+    await until(() => record()?.phase === 'parked')
+    expect(token()).toBeNull()
+    const parked = log().split('\n').filter(l => l.includes('action=parked')).at(-1)!
+    expect(parked).toContain('initiative=agent')
+    expect(parked).toContain('decision=park')
+    expect(parked).toContain('context_tokens=42')
+    expect(parked).toMatch(/session_age_ms=\d+/)
+    expect(parked).toMatch(/since_previous_ms=\d+/)
+    expect((await work('NEXT_WORK')).ok).toBe(true)
+    second = token()!
     const file = join(root, 'attachment.txt')
     writeFileSync(file, 'original attachment')
     const mcp = async (message: string) => {
@@ -159,6 +189,20 @@ test('continuity: park, CLI and MCP ingress, bound original, persistence, no rep
     expect(rows.flat().filter(l => l.includes('ORIGINAL_UNFINISHED'))).toHaveLength(1)
     expect(rows.flat().filter(l => l.includes('BOUNDARY_INPUT'))).toHaveLength(1)
 
+    // A real work input after the continuation permits another transition,
+    // with no timer. A completed continuation alone cannot bootstrap a chain.
+    expect(record()?.workSinceDelivery).toBe(true)
+    expect((await cli(token()!, '--message', 'NEXT_CONTINUATION')).code).toBe(0)
+    await until(() => record()?.phase === 'delivered' && record()?.message === 'NEXT_CONTINUATION')
+    await daemon.close(); daemon = await start()
+    const beforeLoop = token()
+    expect((await maintenance('INTERNAL_NOTICE')).ok).toBe(true)
+    expect((await cli(token()!, '--message', 'LOOP')).code).not.toBe(0)
+    expect(log()).toContain('action=loop-blocked')
+    expect(token()).toBe(beforeLoop)
+    expect((await work('REAL_WORK')).ok).toBe(true)
+    expect(record()?.workSinceDelivery).toBe(true)
+
     // A restart after a possible submit never launches/pastes a second time.
     await daemon.close(); daemon = undefined
     const attempted = { ...r, message: 'POSSIBLE_SUBMIT_NOT_PROVED', phase: 'sending' as const, submittedAt: Date.now() }
@@ -203,4 +247,4 @@ test('continuity: park, CLI and MCP ingress, bound original, persistence, no rep
     await until(() => !token()).catch(() => undefined)
     rmSync(root, { force: true, recursive: true })
   }
-}, 45_000)
+}, 90_000)
