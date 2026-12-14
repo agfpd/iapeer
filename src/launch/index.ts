@@ -236,6 +236,7 @@ export const launch: LaunchFn = async (
       paneLogPath,
       exitLogPath: cfg.exitLogDir ? exitLogPath(cfg.exitLogDir) : undefined,
       invocation,
+      ...(cfg.alwaysOn && spec.runtime === 'notifier' ? { notifierOriginHost: true as const } : {}),
       env, // sandbox the supervisor run-dir (serve-spec + detached spawn) via the injected env
     })
     if (host.ok) {
@@ -351,7 +352,7 @@ export const launch: LaunchFn = async (
         },
         { env },
       )
-      const d = await deliverHosted(identity, firstMessage, env)
+      const d = await deliverHosted(identity, firstMessage, env, cfg.deliveryOrigin, cfg.notifierGuard)
       if (!d.ok) return fail(identity, `hosted deliver failed: ${d.error}`)
       if (d.acceptance === 'pending') return { ...ready(identity), acceptance: 'pending', deliveryId: d.deliveryId }
       // Native acceptance already proves this input. A second mtime gate can only turn an

@@ -456,6 +456,30 @@ describe('processInflight — redeliver, or the sender learns', () => {
     expect(calls).toHaveLength(2)
   })
 
+  test('mixed interruptions notify only ordinary sender, log independent origins', async () => {
+    const deliveryOrigin = { origin: 'notifier.lost_digest' as const,
+      deliveryId: '01234567-aaaa-bbbb-cccc-123456789abc', correlationId: '01234567-aaaa-bbbb-cccc-123456789abd' }
+    recordInflight(state, entry({ id: 'digest', deliveryOrigin }))
+    recordInflight(state, entry({ id: 'ordinary' }))
+    const notifications: any[] = []
+    await processInflight(cfg(), { HOME: root, IAPEER_ROOT: join(root, 'iapeer') }, {}, {
+      processed: () => true, completed: () => false,
+      send: (async (...args: unknown[]) => {
+        notifications.push(args)
+        return ok({ ok: true, delivered_to: { personality: 'alice', runtime: 'claude' }, woke: false, ts: 'x' })
+      }) as never,
+    })
+    expect(notifications).toHaveLength(1)
+    expect(notifications[0][1].message).not.toContain('Affected deliveries (2)')
+    expect(notifications[0][2].deliveryOrigin).toBeUndefined()
+    const rows = readFileSync(join(root, 'logs', 'delivery.log'), 'utf8').trim().split('\n')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toContain('origin=notifier.lost_digest')
+    expect(rows[0]).toContain(`deliveryId=${deliveryOrigin.deliveryId}`)
+    expect(rows[1]).not.toContain('origin=')
+    expect(rows[1]).not.toContain('deliveryId=')
+  })
+
   test('ONE redelivery per message: an orphan that was already redelivered goes to the sender as a notice', async () => {
     recordInflight(state, entry({ message: redeliveryMessage(entry()) }))
     const calls: string[] = []

@@ -14,6 +14,7 @@
 // be implemented independently against a known contract.
 
 import type { OpencodeInputRef } from '../opencode/control.ts'
+import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import type { Intelligence, Runtime } from '../core/constants.ts'
 import type { ApprovalMode } from '../identity/index.ts'
 import type { PublicPeerSummary } from '../registry/index.ts'
@@ -460,6 +461,8 @@ export interface LaunchConfig extends LaunchAdapterConfig {
   beforeOpencodeInput?: (input: OpencodeInputRef) => void
   /** Stronger first-input receipt for a write-ahead submission. */
   confirmFirstInput?: () => boolean
+  notifierGuard?: () => boolean
+  deliveryOrigin?: DeliveryOrigin
   pluginTrustConfigPath?: string
   sockDir: string
   bootDeadlineSecs: number

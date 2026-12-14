@@ -23,6 +23,7 @@ export { defaultRunDir, sockPath, pidPath } from './paths.ts'
  *  resolved cwd. Serialized to `<runDir>/<session>.serve.json` (0600) so the detached daemon process
  *  picks it up — the seam by which launch hands the supervisor a real session at the spawn-flip. */
 export interface ServeSpec {
+  notifierOriginHost?: true
   argv: string[]
   env: Record<string, string>
   cwd: string
@@ -287,6 +288,7 @@ export async function runSupervisorCli(argv: string[]): Promise<number> {
         ...(serve
           ? {
               argv: serve.argv,
+              notifierOriginHost: serve.notifierOriginHost,
               env: serve.env,
               cwd: serve.cwd,
               paneLogPath: serve.paneLogPath,

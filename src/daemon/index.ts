@@ -290,6 +290,7 @@ export async function callTool(
       len: input.message.length,
       att: input.attachments?.length || undefined,
       topic: input.topic,
+      ...(!sent.ok && sent.error.incidentId ? { cause: 'park', incidentId: sent.error.incidentId } : {}),
       err: sent.ok ? undefined : sent.error.message,
     })
     // M2 arm-on-outbound: ONLY on an ok outcome — a failed send means the caller's

@@ -1,3 +1,4 @@
+import { deliveryOriginFields } from '../core/deliveryOrigin.ts'
 import { join } from 'node:path'
 import type { LifecycleConfig } from '../lifecycle/index.ts'
 import { isLaunchdManaged, isStopped } from '../lifecycle/index.ts'
@@ -76,7 +77,7 @@ export async function processFailovers(cfg: LifecycleConfig, env: NodeJS.Process
     gcFailoverTasks(cfg)
     const alive = seam.alive ?? hostSessionAlive, token = seam.token ?? hostSessionToken
     const send = seam.send ?? routeSend, proof = seam.proof ?? refusedBeforeWork
-    const log = (t: FailoverTask, outcome: string) => appendLifecycleEvent(cfg.eventLogDir, { ev: 'failover', identity: t.identity, task: t.id, target: t.targetRuntime, outcome, err: t.error }, { env })
+    const log = (t: FailoverTask, outcome: string) => appendLifecycleEvent(cfg.eventLogDir, { ev: 'failover', identity: t.identity, task: t.id, target: t.targetRuntime, outcome, err: t.error, ...deliveryOriginFields(t.deliveryOrigin) }, { env })
     for (const task of listFailoverTasks(cfg)) {
       // Proofs below read and JSON-parse up to 16 MiB of native evidence per task. Yield between
       // tasks so a long pass never starves the router's HTTP-MCP listener (incident 12.11: a 57 s
@@ -160,7 +161,7 @@ export async function processFailovers(cfg: LifecycleConfig, env: NodeJS.Process
           `[iapeer] Work on ${task.identity} stopped when its model provider refused further calls (${task.failure.errorType ?? 'refusal'}: a usage/rate limit, authentication or overload, not a fault in your work). That native session is quarantined and stopped. Review its durable evidence at ${join(cfg.stateDir, 'failover', 'tasks', task.id + '.json')} and transcript ${task.failure.file}. Reconcile actual tool results before deciding what remains; this is a state-review request, not authorization to replay the original instruction. Do not repeat an operation whose outcome is unknown.`
         const result = await send(caller, { personality: task.personality, runtime: task.targetRuntime, message, topic: task.topic,
           ...(safe && task.attachments?.length ? { attachments: task.attachments } : {}) },
-        { ...deps, env, failoverRetry: true, failoverVisited: task.failoverVisited ?? [task.runtime],
+        { ...deps, env, deliveryOrigin: safe ? task.deliveryOrigin : undefined, failoverRetry: true, failoverVisited: task.failoverVisited ?? [task.runtime],
           failoverTaskId: task.failoverTaskId,
           failoverQueueAtMs: Number.isFinite(Date.parse(task.sentAt)) ? Date.parse(task.sentAt) : task.ts,
           failoverQueueOrderNs: task.fifoOrderNs,

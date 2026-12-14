@@ -60,7 +60,7 @@ export function bootModalAlertText(i: BootModalInfo): string {
 }
 
 export function makeBootModalAlert(
-  opts: { eventLogDir: string; env: NodeJS.ProcessEnv; board?: NoticeBoard; routeDeps?: RouteDeps },
+  opts: { suppress?: (peer:string)=>boolean; eventLogDir: string; env: NodeJS.ProcessEnv; board?: NoticeBoard; routeDeps?: RouteDeps },
   seam: { send?: typeof routeSend; now?: () => number; target?: () => AlertTarget | null } = {},
 ): (info: BootModalInfo) => void {
   const sent = new Map<string, number>()
@@ -83,7 +83,7 @@ export function makeBootModalAlert(
     const last = sent.get(key)
     if (last !== undefined && now() - last < BOOT_MODAL_ALERT_DEDUP_MS) return
     const target = (seam.target ?? (() => readAlertTarget(opts.env)))()
-    if (!target) return
+    if (!target || opts.suppress?.(target.peer)) return
     sent.set(key, now())
     void (async () => {
       let ok = 'false'
@@ -116,7 +116,7 @@ export function bootModalFromEvent(e: Pick<FleetEvent, 'ev' | 'fields'>): BootMo
 
 /** Tail lifecycle.log from its CURRENT end and alert on every new ev=boot-modal line. Returns stop. */
 export function startBootModalWatch(
-  opts: { eventLogDir: string; env: NodeJS.ProcessEnv; board?: NoticeBoard; routeDeps?: RouteDeps; pollMs?: number },
+  opts: { suppress?: (peer:string)=>boolean; eventLogDir: string; env: NodeJS.ProcessEnv; board?: NoticeBoard; routeDeps?: RouteDeps; pollMs?: number },
 ): () => void {
   const alert = makeBootModalAlert(opts)
   const tailer = new FleetEventTailer([{ path: lifecycleLogPath(opts.eventLogDir), src: 'lifecycle' }], opts.pollMs ?? 1000)

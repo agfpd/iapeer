@@ -121,3 +121,101 @@ This model keeps a stream of one-off tasks orderly: one worker per task, with no
 ## Replying to a human: the origin guard
 
 An agent's reply to a human must land in the channel the human wrote from. The router enforces this mechanically: while the human's latest message to that agent is unanswered, a send targeting a *different* channel is held for a one-command confirmation (`iapeer confirm-send <id>`) instead of being delivered. Same-channel replies and initiative pass with no friction. The full contract — the armed-pair model, TTLs, `confirm-send` — is [18 — Origin guard](18-origin-guard.md).
+
+## Internal notifier attribution
+
+Trusted delivery origin is established on the local, in-process CLI path.
+It is not accepted from public CLI flags,
+MCP/Fleet input, trigger configuration, the message body, or its topic.
+
+A new foundation-owned notifier hosting gets a random per-host capability
+from its supervisor. Only its digest is saved alongside the current runtime
+and supervisor process identities in the supervisor run directory. The
+notifier must not pass the capability or descriptor to trigger/check children.
+On a marked send it passes one bounded version-1 JSON frame on the per-child
+FD 3 (EOF, at most 1024 UTF-8 bytes) with `version`, `origin`,
+`correlationId`, and `proof`. The latter is the per-host capability and is
+never put in an envelope, receipt, or log. `IAPEER_NOTIFIER_ORIGIN_FD=3`
+opts in to the private path but is not evidence. The CLI verifies the pipe,
+actual parent executable and birth token, live supervisor generation, and
+capability. This additional proof is needed because an ordinary watch script
+can `exec` a CLI and preserve the notifier parent PID. This is not a security
+boundary against arbitrary code running as the same host user, which can
+inspect or modify owner processes and state.
+
+Only these classes are valid for v1: `notifier.lost_digest` (every relay of a
+LostReporter digest), `notifier.trigger_forward` (watcher primary), and
+`notifier.trigger_fallback` (user trigger fallback). Ordinary fire, alert,
+reply, and separately generated notices remain unmarked. Any missing, stale
+or invalid proof falls back to **the same single ordinary submit** without
+metadata. An old runtime or supervisor simply continues making ordinary
+deliveries until the next supervised launch with both sides updated. No
+HTTP daemon is required to attribute a submit.
+
+Attributed delivery outcomes add top-level logfmt fields `origin`,
+`correlationId` and `deliveryId`. The notifier chooses one UUID for the
+logical signal or digest; the core owns a separate ID for the original
+submit. Subsequent custody/acceptance/resolution logs keep that original
+`deliveryId` and preserve existing native receipt `id` and status fields.
+A new native receipt created during internal redispatch may have a different
+native `id`; it does not change the original trace ID. Independent notifier
+submissions, including a fallback link, have separate delivery IDs.
+Notification summaries are not attributed; when necessary the interruption
+log emits one outcome per delivery so a monitor can distinguish mixed
+origins without hiding primary failures. The v1 compatibility path refuses authenticated lost digests rather than
+dispatching them to a model. Do not mix an old, unmarked notifier with a
+new supervisor and expect attribution of past traffic.
+
+### Notifier v2: durable submission, not escalation by another agent
+
+The supervised notifier writes its outbox **before** sending. It uses
+`iapeer notifier-prepare TARGET`, `notifier-submit TARGET --message-file -
+[--topic TOPIC]`, and `notifier-lookup TARGET`. No sender/runtime override.
+Each process receives the same authenticated FD 3 frame:
+
+    {version:2, proof, origin, correlationId:workId, attemptId, untilMs,
+     fallback?:personality, createdMs?:epochMs}
+
+Only a primary (`notifier.trigger_forward`, timer or watcher) can nominate
+an explicit fallback. A monitor (`notifier.monitor`, selected by the
+trusted registration, not its topic) must supply createdMs. The other
+origin is `notifier.trigger_fallback`. All IDs are lower-case UUIDs. V2
+does **not** degrade to an ordinary send. Stdout is a single JSON verdict:
+
+    {version:2,workId,attemptId,status,incidentId?,retryAtMs?,independentTarget?}
+
+The submitter treats a lost reply as unknown, not as refusal. SQLite
+`state/lifecycle/notifier-custody.sqlite` serializes writers across CLI
+processes. Prepare is repeatable before submit. Lookup of a prepared
+attempt durably fences it as rejected; no late submit can use that ID.
+Absent history is unknown. A submit claims unknown before leaving the
+transaction to call normal transport, with continuity and the final host
+gate still in force. No second route is issued for a claimed work item.
+An exact positive acceptance record can settle a lost reply. Accepted
+means **kernel custody**, including a durable queue or pending native
+receipt, never completion. The monitor is live only (15 seconds maximum):
+no wake, composer/ephemeral backlog, held relay, fallback, or retry.
+The gate ends at the first native input frame, not at the end of the turn.
+It cannot retract started input. Tagged service receipts never launch an
+operator or caller model. Late native user input settles the original ID
+on the existing acceptance tick. A matching monitor receipt on the last
+native Codex input excludes a post-limit continuation nudge.
+
+For the supported Codex file-auth configuration, an account park is
+scoped to workspace **and** subject. No identity secret is exported.
+Overlapping refusals share an opaque incident UUID. The diagnostic index
+`state/iapeer/notifier-incidents/<UUID>.json` records incidentId, identities
+and [fromMs,untilMs); absence does not prove a healthy account. Timestamps
+are epoch milliseconds. Other providers and ambiguous auth configurations
+are not proof of account independence. A stopped primary before dispatch
+may authorize its nominated non-ephemeral Codex alternate only with a
+proven distinct key and no active block; revalidate before dispatch.
+Unknown or common dependency never enables fallback. Only explicit
+rejection with retryAtMs allows a later fresh primary attempt within its
+original lifetime. Delivery TTL gates transfer to kernel custody, not
+execution of an accepted FIFO job. An uncertain FIFO first-input claim
+remains held for reconciliation, not resubmission. Never delete claims to
+clear old cards. Direct human input keeps the ordinary selector, including
+the pre-existing on-demand quota recovery policy.
+
+For audit boundaries, reader bootstrap and notices see [19](19-notices.md).

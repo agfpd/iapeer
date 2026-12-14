@@ -76,6 +76,10 @@ export interface NoticeInput {
 }
 
 export interface Notice extends NoticeInput {
+  revision?: number
+  recovered?: boolean
+  unclassified?: number
+  counts?: { waiting:number; unknown:number; accepted:number; expired:number }
   id: string
   audience: NoticeAudience
   summary: string
@@ -205,6 +209,19 @@ export class NoticeBoard {
       { env: this.env, nowMs },
     )
     return { notice, deduped: false }
+  }
+
+  replaceProjection(notices:Notice[]) {
+    const ids=new Set(notices.map(n=>n.id))
+    for (const [key,n] of this.live) if (n.revision && !ids.has(n.id)) this.live.delete(key)
+    for (const n of notices) {
+      const old=this.live.get(n.id)
+      if (old && old.revision! >= n.revision!) continue
+      this.live.set(n.id,n)
+      appendNoticeEvent(this.logDir,{ ev:'notice-raised',id:n.id,kind:n.kind,audience:'owner',revision:n.revision,
+        personality:n.personality,runtime:n.runtime,error_type:n.errorType,created:n.createdMs,expires:n.expiresMs,
+        summary:n.summary },{env:this.env,nowMs:this.now()})
+    }
   }
 
   /** Live notices for `audience`, oldest first (GET /fleet/v1/notices + the snapshot field).

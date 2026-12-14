@@ -1,3 +1,6 @@
+import { readSessionSlices } from './sessionfiles.ts'
+import { readAcceptance } from '../launch/acceptanceStore.ts'
+import { join } from 'node:path'
 // Limit-resume — the NUDGE half of the limit-park contract (lifecycle/limitpark.ts, docs/19 §9).
 //
 // Invariant: a peer stopped by an exhausted model limit mid-task continues by itself after the
@@ -29,6 +32,27 @@ import { workOriginAtLimit, workOriginStillValid } from '../lifecycle/workOrigin
 import { sessionQuarantined } from '../lifecycle/failover.ts'
 import { accountLimitActive } from '../lifecycle/accountlimit.ts'
 
+
+// A native monitor that crossed the boundary *before* a quota refusal is still
+// a diagnostic, not unfinished work. Require the exact last native user input
+// AND the authenticated receipt: quoting a tag or reusing its topic is not proof.
+export function diagnosticRefusal(cfg: LifecycleConfig, p: LimitPark): boolean {
+  if (p.runtime !== 'codex' || !p.file) return false
+  const lines = readSessionSlices(p.file, 2 * 1024 * 1024)?.tail.split('\n') ?? []
+  for (const line of lines.reverse()) {
+    let row
+    try { row=JSON.parse(line) } catch { continue }
+    if (row.type !== 'response_item' || row.payload?.type !== 'message' || row.payload.role !== 'user') continue
+    const text = row.payload.content?.length === 1 && row.payload.content[0]?.text
+    if (typeof text !== 'string' || !(Date.parse(row.timestamp) <= p.eventAtMs)) return false
+    const id = /\[iapeer deliveryId=([0-9a-f-]{36})\]$/.exec(text.trim())?.[1]
+    if (!id) return false
+    const r=readAcceptance(cfg.supervisorRunDir ?? join(cfg.stateDir,'..','supervisor'),id)
+    return r?.identity===p.identity && r.message.trim()===text.trim() &&
+      (r.deliveryOrigin?.origin==='notifier.monitor' || r.deliveryOrigin?.origin==='notifier.lost_digest')
+  }
+  return false
+}
 
 export function limitResumeMessage(p: LimitPark): string {
   return (
@@ -65,6 +89,11 @@ export async function processLimitResumes(
     }
   }
   for (const p of listLimitParks(cfg)) {
+    if (diagnosticRefusal(cfg,p)) {
+      clearLimitPark(cfg,p.identity)
+      log({identity:p.identity,outcome:'diagnostic-audit-only'})
+      continue
+    }
     if (sessionQuarantined(cfg, p.identity, p.sessionId)) {
       clearLimitPark(cfg, p.identity)
       log({ identity: p.identity, outcome: 'skipped-failover' })

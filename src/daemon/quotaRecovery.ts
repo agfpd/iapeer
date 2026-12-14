@@ -1,6 +1,6 @@
 // Demand-driven use of Codex's identity-validated ordinary-usage permission.
 // No thread/turn RPC, work custody, continuation nudge, or modification of a park.
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Database } from 'bun:sqlite'
@@ -52,7 +52,7 @@ async function readUsage(cfg: Config, auth: CodexUsageAuth, dir: string): Promis
 
 // A warm endpoint may predate a launch.env edit. Don't certify that hosting
 // using a different auth home or a provider/profile override on its argv.
-function hostingMatchesAuth(identity: string, cwd: string, auth: CodexUsageAuth, env: NodeJS.ProcessEnv): boolean {
+export function hostingMatchesAuth(identity: string, cwd: string, auth: Pick<CodexUsageAuth, 'home'>, env: NodeJS.ProcessEnv): boolean {
   if (!hostSessionAlive(identity, env)) return true // cold wake will use current launch configuration
   try {
     const spec = JSON.parse(readFileSync(servePath(hostRunDir(env), identity), 'utf8'))
@@ -94,6 +94,12 @@ export function makeInboundRuntimeSelector(cfg: Config, env: NodeJS.ProcessEnv,
     const select = (permission?: (failure: ProviderFailure | undefined) => boolean) =>
       selectFailoverRuntime(cfg, peer, explicit, now(), [], env, permission)
     const normal = select()
+    if (!normal.ok && (explicit ?? peer.runtime) === 'codex') {
+      const current = activeCodexAccountPark(cfg, peer.cwd, now(), env)
+      if (current?.incidentId && !existsSync(join(cfg.stateDir, 'codex-' + peer.personality + '.stopped'))) {
+        normal.error.incidentId = current.incidentId
+      }
+    }
     // Registry-resolved natural presence (the bridge authenticates the human;
     // this doesn't elevate the shared MCP identity header into user auth).
     if (normal.ok || caller.intelligence !== 'natural' || !['telegram', 'web', 'voicetalk'].includes(caller.runtime) ||

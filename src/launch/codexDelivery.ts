@@ -1,6 +1,7 @@
 // Codex's pty ACK proves bytes, not submission. Keep this gate below launch AND warm transport.
 // Native evidence: rust-v0.164.0 chatwidget/input_submission.rs (history), input_queue.rs (preview),
 // and external_writer_view_shows_notice_instead_of_composer.snap (read-only ownership conflict).
+import { isDeliveryUuid, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { codexSessionCwd } from './adapters/transcriptTail.ts'
@@ -9,7 +10,7 @@ import { pidPath, servePath } from '../supervisor/paths.ts'
 import { captureHostState } from '../supervisor/capture.ts'
 import { randomUUID } from 'node:crypto'
 import { pidStartToken } from '../supervisor/paths.ts'
-import { writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot } from './acceptanceStore.ts'
+import { acceptancePath, writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot } from './acceptanceStore.ts'
 import { spawnSync } from 'node:child_process'
 import { codexInputReady } from './codexReadiness.ts'
 
@@ -142,21 +143,24 @@ export async function confirmCodexDelivery(message: string, io: CodexDeliveryIO)
   return { ok: true, acceptance: 'pending', error: 'Codex acceptance pending: native receipt not yet available; core owns resolution, do not resend' }
 }
 
-export async function deliverCodexToHost(runDir: string, identity: string, message: string, env: NodeJS.ProcessEnv): Promise<DeliverResult> {
+export async function deliverCodexToHost(runDir: string, identity: string, message: string, env: NodeJS.ProcessEnv, deliveryOrigin?: DeliveryOrigin, valid?: () => boolean): Promise<DeliverResult> {
   let record: AcceptanceRecord | undefined
   try {
     const spec = JSON.parse(readFileSync(servePath(runDir, identity), 'utf8'))
     const token = readFileSync(pidPath(runDir, identity), 'utf8')
     const home = spec.env?.CODEX_HOME || env.CODEX_HOME || (spec.env?.HOME || env.HOME ? join(spec.env?.HOME || env.HOME, '.codex') : undefined)
     if (!home || typeof spec.cwd !== 'string') return { ok: false, error: 'Codex receipt paths unavailable' }
-    const id = randomUUID()
+    // On the first native submit use the router's original delivery ID. On a
+    // redispatch an existing native receipt must never be overwritten.
+    const original = deliveryOrigin?.deliveryId
+    const id = isDeliveryUuid(original) && !existsSync(acceptancePath(runDir, original)) ? original : randomUUID()
     // Preserve the routed envelope verbatim (inflight/provenance readers still find it), while
     // preventing a recurring compact time-only envelope from confirming another day's input.
     message += `\n[iapeer deliveryId=${id}]`
     const receipt = codexReceiptBaseline(home, spec.cwd, message)
     const parent = Number(token.trim().split(/\s/)[0])
     const children = spawnSync('pgrep', ['-P', String(parent)], { encoding: 'utf8' }).stdout?.trim().split(/\s+/).map(Number).filter(n => n > 0) ?? []
-    record = { id, identity, token, home, cwd: spec.cwd, message, snapshot: receipt.snapshot,
+    record = { id, identity, token, home, cwd: spec.cwd, message, deliveryOrigin, snapshot: receipt.snapshot,
       nativeProcesses: children.map(pid => ({ pid, token: pidStartToken(pid) })),
       embeddedNative: Array.isArray(spec.argv) && spec.argv.includes('--no-daemon'),
       createdAt: Date.now(), updatedAt: Date.now(), writerPid: process.pid, writerToken: pidStartToken(process.pid), status: 'prepared' }
@@ -167,7 +171,9 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
       ...receipt,
       beforeSend: () => { record!.status = 'sending'; writeAcceptance(runDir, record!) },
       state: () => captureHostState(runDir, identity),
-      send: () => deliverToHost(runDir, identity, message),
+      send: () => deliverToHost(runDir, identity, message, { valid: () =>
+        (!deliveryOrigin?.untilMs || Date.now() < deliveryOrigin.untilMs) &&
+        (deliveryOrigin?.origin !== 'notifier.monitor' || !!valid) && (!valid || valid()) }),
       resubmit: () => sendControlToHost(runDir, identity, [Buffer.from('\r')]),
       sameHost: () => { try { return readFileSync(pidPath(runDir, identity), 'utf8') === token } catch { return false } },
       attached: () => existsSync(join(runDir, `${identity}.attached`)),

@@ -1,6 +1,8 @@
 // Result type + IapError. Consolidated from inter-agent-protocol/src/lib/errors.ts (as-is).
 
 export class IapError extends Error {
+  /** Internal structured rejection; never derived by parsing an error message. */
+  incidentId?: string
   constructor(message: string) {
     super(message)
     this.name = 'IapError'

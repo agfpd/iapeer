@@ -1,3 +1,4 @@
+import { recordFailure, auditGap } from './failureJournal.ts'
 // Per-delivery outcome log — the daemon's DURABLE trace of EVERY send_to_peer it
 // routes (Ф-#8a transport hardening). This closes the observability gap the
 // 09.06 long-message investigation hit: a sender held an `ok:true` while the
@@ -56,9 +57,14 @@ export function appendDeliveryEvent(
 ): void {
   if (!logDir) return
   const env = opts.env ?? process.env
-  appendRotatedEvent(deliveryLogPath(logDir), fields, {
-    nowMs: opts.nowMs,
+  const nowMs = opts.nowMs ?? Date.now()
+  const meta = recordFailure(logDir,fields,nowMs)
+  let failed = false
+  appendRotatedEvent(deliveryLogPath(logDir), meta ? {...fields,...meta} : fields, {
+    onFailure: () => { failed = true }, durable: !!meta,
+    nowMs,
     maxBytes: envPosInt(env.IAPEER_DELIVERY_LOG_MAX_BYTES, DEFAULT_LOG_MAX_BYTES),
     keep: envPosInt(env.IAPEER_DELIVERY_LOG_KEEP, DEFAULT_LOG_KEEP),
   })
+  if (meta) auditGap(logDir, failed && meta.journal === 'gap', nowMs)
 }

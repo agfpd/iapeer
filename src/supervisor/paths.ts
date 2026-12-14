@@ -13,6 +13,15 @@ export function defaultRunDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export const sockPath = (runDir: string, session: string): string => join(runDir, `${session}.sock`)
+export interface NotifierHost {
+  supervisorPid: number
+  supervisorToken: string
+  childPid: number
+  childToken: string
+  executable: string
+  proofHash: string
+}
+export const notifierHostPath = (runDir: string, session: string): string => join(runDir, `${session}.notifier-host.json`)
 export const pidPath = (runDir: string, session: string): string => join(runDir, `${session}.pid`)
 /** Presence advertises acknowledged input and the short-lived reload fence. Legacy hosts lack it. */
 export const inputProtocolPath = (runDir: string, session: string): string => join(runDir, `${session}.input-v1`)

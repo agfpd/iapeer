@@ -559,3 +559,80 @@ outcome=nudged|progressed|retry|gave-up|dropped|skipped-nondefault`.
 
 **Not covered:** opencode (its `session.error` states no reset) and a claude per-model bucket
 (no reset stated) — both still raise the notice; the owner resumes by hand.
+
+## Persistent delivery projections (additive to the ephemeral board)
+
+The daemon is the only board writer. It merges private, absolute v1 facts
+on startup and every five seconds. No IAP, model, approval or owner action
+is involved. Only these projected kinds have durable IDs and monotonically
+increasing positive integer `revision`. An updated revision (and initial
+load after restart) can emit another `notice-raised` hint. Read GET
+`/fleet/v1/notices` or the individual item; deduplicate by ID and highest
+revision, including across reconnects. A missing item is not success.
+Clients must persist the remote message binding and edit rather than
+sending another alert. Active expiry is 8640000000000000; terminal items
+remain visible for one day, not the seven-day upstream cleanup period.
+
+* `notifier-undelivered`, id `nu-<UUID>`: notifier-runtime alone writes
+  `state/notifier-undelivered/<workId>.json`; the audit reader alone writes
+  `state/delivery-audit/<eventId>.json` for ordinary failures. Format:
+  `{version:1,workId,incidentId,canonicalIncidentId?,createdMs,updatedMs,state,deliveryId?}`.
+  Only normalized values enter the projector. `counts` partitions work
+  into waiting, unknown, expired and accepted. Unknown never authorizes
+  replay; expired is final non-delivery. Recovered means all accepted,
+  **not** executed. `unclassified` is a subset, not a fifth outcome.
+  Unattributed causes use 00000000-0000-4000-8000-000000000001. One
+  persistent carrier holds them without a silence timer. The first
+  proven cause inherits its id. A later assignment joins an existing
+  cause or splits off a proven independent one. A new unknown after
+  expiry may create a new alert; future correlation cannot be predicted.
+* `delivery-audit-gap`, id `gap-<UUID>`: one immutable
+  `state/delivery-gaps/<gapId>.json` with version 1, gapId and createdMs
+  per observed break. No work counters or success inference.
+* `monitor-silent`, id `ms-<UUID>`: only Doc's watchdog writes
+  `state/notifier-watchdog/status.json` with version 1, incidentId,
+  createdMs, updatedMs and state silent or restored. Revision 1 (silent)
+  persists through restart, revision 2 (restored) means only that the
+  journal is updating again. The kernel does not inspect host-specific
+  log paths. No stdout escalation.
+
+All three have owner audience, personality and runtime `notifier`.
+They carry no original text, paths, raw errors or account identifiers.
+Existing peer-mute notices describe a separate fact. For established
+account outages, affected model-targeted diagnostic notices are audited
+instead of requesting a delayed investigation on recovery.
+
+### Failure metadata and the activation cut
+
+For negative delivery, composer-delivery, inflight-interrupted and
+inflight-undelivered outcomes only, the kernel first attempts a private
+SQLite FULL/DELETE transaction beside delivery.log in
+`delivery-failures.sqlite` (schema v1). The database stores seq, opaque
+eventId, atMs, outcome, closed reason, trusted origin, optional incidentId,
+deliveryId and auditEpoch. No payload, target or free-form reason. Failure
+is not proof of non-acceptance. No busy wait for another writer. The
+subsequent logfmt append carries the same eventId, auditEpoch, auditOrigin
+and journal=ok|gap. The reader recovers journal=gap from the log; notifier
+and core diagnostic outcomes are not re-counted as ordinary work. Neither
+sink retries delivery. A double failure emits a fixed stderr message and
+attempts a separate durable gap. There is no durability guarantee before
+the first successful write or under complete storage loss.
+
+Bootstrap records reader cursors and fsyncs them **before** atomically
+publishing `delivery-audit.epoch` (UUID plus LF in the log directory).
+A single marker read per event identifies the epoch in both sinks.
+A missing or mismatched marker after bootstrap is a gap, never permission
+to import history. Check database generation and the actual per-epoch
+retention.prunedThrough (absent = 0), not holes in AUTOINCREMENT. The
+global watermark remains in meta. Retain at most 10,000 rows and prune
+older than seven days on writes. Persist projection before advancing
+a cursor. Keep cursor, epoch, outbox, projection and claims on rollback;
+do not re-enable a legacy digest/batch consumer over accumulated state.
+
+Order: prepare both rendering clients and trusted notifier, quiesce legacy
+diagnostic producers and preserve their backlog without replay, bootstrap
+the reader at a clean boundary, install the matching kernel and supervised
+notifier generation, verify one reader and watchdog, then release work.
+This contract does not authorize an activation. Sandbox proofs:
+`scripts/proof-notifier-{origin,epoch,faces}.ts` (set IAPEER_TEST_SANDBOX=1;
+external helper arguments are isolated test candidates).

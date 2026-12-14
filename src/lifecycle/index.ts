@@ -14,6 +14,9 @@ import { enabled as assessmentEnabled, activeFor, read as readAssessment, save a
 // sweepZombies skip it. Only daemon-owned (no-plist) peers are managed here.
 
 import type { OpencodeInputRef } from '../opencode/control.ts'
+import { activeCodexAccountPark } from './accountlimit.ts'
+import { readAcceptance } from '../launch/acceptanceStore.ts'
+import { deliveryOriginFields, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { limitHoldActive, readLimitPark, listLimitParks } from './limitpark.ts'
 import { readContinuity, saveContinuity } from './continuityStore.ts'
 import { noteHostingGeneration, noteWorkOrigin } from './workOrigin.ts'
@@ -1022,6 +1025,8 @@ export interface WakeArgs {
   beforeFirstInput?: () => void
   beforeOpencodeInput?: (input: OpencodeInputRef) => void
   confirmFirstInput?: () => boolean
+  notifierGuard?: () => boolean
+  deliveryOrigin?: DeliveryOrigin
   /** Autonomous core events must not execute the peer's operator-facing launch-seed. */
   suppressInitialPrompt?: boolean
   personality: string
@@ -1386,6 +1391,8 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       beforeFirstInput: args.beforeFirstInput,
       beforeOpencodeInput: args.beforeOpencodeInput,
       confirmFirstInput: args.confirmFirstInput,
+      notifierGuard: args.notifierGuard,
+      deliveryOrigin: args.deliveryOrigin,
       env,
     }
     // C2 — initial_prompt (launch-seed): on a FRESH wake, seed the first turn with
@@ -2122,6 +2129,11 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
   const next = peekPersonalityTask(cfg, personality)
   if (!next) return null
   const { identity, item } = next
+  if (item.deliveryOrigin?.origin === 'notifier.monitor' || item.deliveryOrigin?.origin === 'notifier.lost_digest') {
+    appendLifecycleEvent(cfg.eventLogDir, { ev: 'diagnostic-suppressed', identity, ...deliveryOriginFields(item.deliveryOrigin) }, { env })
+    removeEphemeralTask(cfg, identity, item.seq)
+    return null
+  }
   runtime = parseSessionName(identity)!.runtime
   const peer = findPeer(readPeersIndex({ env }), personality)
   const runtimes = new Set([runtime, ...(peer?.runtimes ?? []), ...listQueuedIdentities(cfg).flatMap(id => {
@@ -2136,6 +2148,26 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
     removeEphemeralTask(cfg, identity, item.seq) // stale STATUS, never an addressed work item
     return null
   }
+  const service = item.deliveryOrigin?.version === 2 ? item.deliveryOrigin : undefined
+  // The disk FIFO owns an accepted work item. Once first input may have
+  // started, a crash cannot make it eligible for another native submission.
+  const claim = service && join(cfg.stateDir, 'notifier-first-input', service.deliveryId)
+  if (claim && existsSync(claim)) {
+    const proof = readAcceptance(cfg.supervisorRunDir ?? join(cfg.stateDir,'..','supervisor'), service!.deliveryId)
+    if (proof?.status === 'delivered' && proof.deliveryOrigin?.correlationId === service!.correlationId) {
+      removeEphemeralTask(cfg,identity,item.seq)
+      rmSync(claim,{force:true})
+    }
+    return null
+  }
+  const eligible = () => !!peer && !isStopped(cfg,identity) &&
+    (runtime !== 'codex' || !activeCodexAccountPark(cfg,peer.cwd,Date.now(),env))
+  if (service && !eligible()) return null
+  const checkpoint = claim ? () => {
+    if (!eligible()) throw Error('queued route unavailable')
+    mkdirSync(join(cfg.stateDir,'notifier-first-input'),{recursive:true,mode:0o700})
+    writeFileSync(claim, identity, {flag:'wx',mode:0o600,flush:true})
+  } : undefined
   let deliveryRuntime = runtime
   if (item.failoverEligible) {
     if (!peer) return null
@@ -2148,12 +2180,15 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
   // Durable drain trace: which item, how deep the queue.
   appendLifecycleEvent(
     cfg.eventLogDir,
-    { ev: 'ephemeral-drain', identity, seq: item.seq, runtime: deliveryRuntime, fifoAtMs: item.fifoAtMs, fifoOrderNs: item.fifoOrderNs, depth: ephemeralQueueDepth(cfg, identity) },
+    { ev: 'ephemeral-drain', identity, seq: item.seq, runtime: deliveryRuntime, fifoAtMs: item.fifoAtMs, fifoOrderNs: item.fifoOrderNs, depth: ephemeralQueueDepth(cfg, identity), ...deliveryOriginFields(item.deliveryOrigin) },
     { env },
   )
   const wake = deps.wakeFn ?? wakeOrSpawn
   const acceptedAtMs = Date.now()
-  const result = await wake({ personality, runtime: deliveryRuntime, topic: item.topic, task: item.task, ...(item.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) }, { cfg, env })
+  const result = await wake({ personality, runtime: deliveryRuntime, topic: item.topic, task: item.task,
+    // untilMs gates transfer INTO custody, not execution of an already accepted FIFO job.
+    deliveryOrigin: service ? {...service,untilMs:undefined} : item.deliveryOrigin,
+    ...(checkpoint ? {beforeFirstInput:checkpoint,beforeOpencodeInput:checkpoint,notifierGuard:eligible} : {}), ...(item.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) }, { cfg, env })
   // Remove ONLY when THIS wake actually delivered the task. On the live-session fast
   // path (READY, taskDelivered:false) a CONCURRENT wake delivered ITS OWN task — ours
   // was NOT delivered. Deleting it here would silently drop a queued task (the loss the
@@ -2167,7 +2202,7 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
       const peer = findPeer(readPeersIndex({ env }), personality)
       const actual = buildProcessAddress(deliveryRuntime, personality)
       if (peer) {
-        const note = { identity: actual, personality, runtime: deliveryRuntime, cwd: peer.cwd, fifoOrderNs: item.fifoOrderNs,
+        const note = { deliveryOrigin: item.deliveryOrigin, identity: actual, personality, runtime: deliveryRuntime, cwd: peer.cwd, fifoOrderNs: item.fifoOrderNs,
           sessionToken: hostSessionToken(actual, env), ts: acceptedAtMs, acceptedAtMs, sentAt: from.sentAt ?? new Date(acceptedAtMs).toISOString(),
           caller: { personality: from.fromPersonality, runtime: from.fromRuntime },
           message: item.failoverTaskId ? from.message.replace(new RegExp(`\\n\\[iapeer taskId=${item.failoverTaskId}\\]$`), '') : from.message,
@@ -2178,6 +2213,7 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
       }
     } catch { /* a provenance write failure never invents authorization or requeues a delivered job */ }
     removeEphemeralTask(cfg, identity, item.seq)
+    if (claim) rmSync(claim,{force:true})
   }
   return result
 }

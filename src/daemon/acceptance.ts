@@ -1,4 +1,5 @@
 // Reconcile an uncertain native submit. This module never sends input to the original receiver.
+import { deliveryOriginFields } from '../core/deliveryOrigin.ts'
 import { rmSync } from 'node:fs'
 import { listAcceptance, readAcceptance, writeAcceptance, acceptancePath, readResolutionNotice, writeResolutionNotice, type AcceptanceRecord } from '../launch/acceptanceStore.ts'
 import { codexReceiptBaseline } from '../launch/codexDelivery.ts'
@@ -43,6 +44,7 @@ function noticePayload(r: AcceptanceRecord, runDir: string): { message: string; 
   return { message: JSON.stringify(event), attachments: [event.originalEnvelopeFile] }
 }
 export interface AcceptanceOptions {
+  suppress?: (personality:string, since:number)=>boolean
   runDir: string
   logDir: string
   env: NodeJS.ProcessEnv
@@ -67,10 +69,11 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
     const runtime = r.identity.startsWith('claude-') ? 'claude' : 'codex'
     const personality = r.identity.slice(runtime.length + 1)
     if (r.resolution) {
+      if (r.deliveryOrigin) continue
       // Closure releases the caller's downstream custody too, but never the operator channel.
       // This checkpoint is separate from both the immutable decision and mutable native notices.
       const from = iapOrigin(r.message)
-      if (!from || from.fromRuntime === 'core') continue
+      if (!from || from.fromRuntime === 'core' || opts.suppress?.(from.fromPersonality,r.createdAt)) continue
       const notice = readResolutionNotice(opts.runDir, r.id)
       if (notice?.status === 'sent') continue
       if (notice?.status === 'sending') {
@@ -81,7 +84,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       writeResolutionNotice(opts.runDir, r.id, { status: 'sending', at: now })
       try {
         const result = await send(systemCaller(), { personality: from.fromPersonality, runtime: from.fromRuntime,
-          topic: 'delivery-acceptance', ...noticePayload(r, opts.runDir) }, { ...opts.routeDeps, env: opts.env, coreNotice: true })
+          topic: 'delivery-acceptance', ...noticePayload(r, opts.runDir) }, { ...opts.routeDeps, env: opts.env, deliveryOrigin: undefined, coreNotice: true })
         writeResolutionNotice(opts.runDir, r.id, result.ok ? { status: 'sent', at: now } : undefined)
       } catch { /* keep the ambiguous claim; the owner board exposes it next tick */ }
       continue
@@ -97,7 +100,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       if (isAlive(r.writerPid, r.writerToken)) continue // preparation may still enter send
       r.status = 'failed'; r.managed = true; r.reason = 'writer died before paste boundary'
       r.updatedAt = now; writeAcceptance(opts.runDir, r)
-      appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status })
+      appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status, ...deliveryOriginFields(r.deliveryOrigin) })
     }
     if (!['delivered', 'failed'].includes(r.status)) {
       const receipt = runtime === 'claude' ? {
@@ -125,7 +128,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       if (r.status !== previous) {
         r.callerNotice = undefined; r.operatorNotice = undefined; r.lastAlertAt = undefined
         r.updatedAt = now; writeAcceptance(opts.runDir, r)
-        appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status })
+        appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status, ...deliveryOriginFields(r.deliveryOrigin) })
       } else if (r.deadSince !== previousDeadSince) writeAcceptance(opts.runDir, r)
     }
     if (r.status === 'pending') continue
@@ -135,10 +138,17 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
         eventAtMs: r.updatedAt,
         errorType: `${r.status}:${r.id}`, summary: `${r.status} delivery ${r.id} to ${r.identity}`, content: acceptanceEvent(r) })
     }
+    // Service receipts are reconciled on the original ID, never by waking a relay.
+    if (r.deliveryOrigin) continue
     const from = iapOrigin(r.message)
     const notify = async (slot: 'callerNotice' | 'operatorNotice', target: { peer: string; runtime?: string }) => {
       if (readAcceptance(opts.runDir, r.id)?.resolution) return
-      if (r[slot] === 'sent') return
+      if (r[slot] === 'sent' || r[slot] === 'audit') return
+      if (opts.suppress?.(target.peer,r.createdAt)) {
+        r[slot]='audit'
+        writeAcceptance(opts.runDir,r)
+        return
+      }
       // Claim BEFORE sending. A restart in this boundary is visible unresolved notification custody,
       // never a blind repeated fallback task. The original receiver is never replayed.
       if (r[slot] === 'sending') {
@@ -150,7 +160,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       r[slot] = 'sending'; writeAcceptance(opts.runDir, r)
       try {
         const result = await send(systemCaller(), { personality: target.peer, runtime: target.runtime,
-          topic: 'delivery-acceptance', ...noticePayload(r, opts.runDir) }, { ...opts.routeDeps, env: opts.env, coreNotice: true })
+          topic: 'delivery-acceptance', ...noticePayload(r, opts.runDir) }, { ...opts.routeDeps, env: opts.env, deliveryOrigin: undefined, coreNotice: true })
         if (result.ok) r[slot] = 'sent'
         else r[slot] = undefined // refusal before durable custody: retry notification, not receiver input
       } catch { /* ambiguous send: keep sending claim, board exposes it next tick */ }
@@ -166,7 +176,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       writeAcceptance(opts.runDir, r)
     }
     if (['delivered', 'failed'].includes(r.status) && now - r.updatedAt > FINAL_KEEP_MS
-      && (!from || from.fromRuntime === 'core' || r.callerNotice === 'sent')
-      && (r.status === 'delivered' || !operator || r.operatorNotice === 'sent')) rmSync(acceptancePath(opts.runDir, r.id), { force: true })
+      && (!from || from.fromRuntime === 'core' || r.callerNotice === 'sent' || r.callerNotice === 'audit')
+      && (r.status === 'delivered' || !operator || r.operatorNotice === 'sent' || r.operatorNotice === 'audit')) rmSync(acceptancePath(opts.runDir, r.id), { force: true })
   }
 }

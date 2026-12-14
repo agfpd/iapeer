@@ -1,5 +1,5 @@
 // Account-wide selection circuit breaker, deliberately separate from continuation parks.
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, statSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve, isAbsolute } from 'node:path'
 import { readHostLaunchEnv, readLaunchEnv, writeFileAtomic } from '../storage/index.ts'
@@ -47,7 +47,12 @@ function accountIdentity(cwd: string, env: NodeJS.ProcessEnv): AuthIdentity | un
   } catch { return }
 }
 const pathFor = (cfg: Config, key: string) => join(cfg.stateDir, 'failover', 'accounts', `${key}.json`)
-export interface AccountPark { eventAtMs: number; resetsAtMs: number; sourceIdentity: string; blockedPeers: string[]; clearedAtMs?: number }
+export function configuredAccount(cwd: string, env: NodeJS.ProcessEnv) {
+  const auth = accountIdentity(cwd, env)
+  if (auth) return { key: auth.key, home: auth.home }
+}
+export const incidentDir = (cfg: Config) => join(cfg.stateDir, '..', 'iapeer', 'notifier-incidents')
+export interface AccountPark { incidentId?: string; fromMs?: number; eventAtMs: number; resetsAtMs: number; sourceIdentity: string; blockedPeers: string[]; clearedAtMs?: number }
 function readPark(cfg: Config, key: string): AccountPark | undefined {
   try { return JSON.parse(readFileSync(pathFor(cfg, key), 'utf8')) } catch { return }
 }
@@ -78,9 +83,18 @@ export function recordAccountLimit(cfg: Config, d: MuteDetection, env: NodeJS.Pr
     readPeerProfile(p.cwd)?.failover !== false && !existsSync(join(cfg.stateDir, `codex-${p.personality}.stopped`)) &&
     accountIdentity(p.cwd, env)?.key === key).map(p => p.personality).sort()
   mkdirSync(join(cfg.stateDir, 'failover', 'accounts'), { recursive: true, mode: 0o700 })
-  const park: AccountPark = { eventAtMs: d.atMs, resetsAtMs: d.resetsAtMs!, sourceIdentity: `${d.runtime}-${d.personality}`, blockedPeers }
+  const overlapping = old && !old.clearedAtMs && old.resetsAtMs > d.atMs ? old : undefined
+  const incidentId = overlapping?.incidentId ?? randomUUID()
+  const fromMs = overlapping?.fromMs ?? d.atMs
+  const park: AccountPark = { incidentId, fromMs, eventAtMs: d.atMs, resetsAtMs: Math.max(overlapping?.resetsAtMs ?? 0, d.resetsAtMs!), sourceIdentity: `${d.runtime}-${d.personality}`, blockedPeers }
   writeFileAtomic(pathFor(cfg, key), JSON.stringify(park) + '\n')
-  appendLifecycleEvent(cfg.eventLogDir, { ev: 'account-park', runtime: 'codex', account_key: key, resetAt: new Date(park.resetsAtMs).toISOString(), source: park.sourceIdentity, blocked_peers: blockedPeers.join(',') }, { env })
+  const identities = readPeersIndex({ env }).peers.filter(p => p.intelligence === 'artificial' &&
+    p.runtimes.includes('codex') && accountIdentity(p.cwd, env)?.key === key).map(p => 'codex-' + p.personality)
+  mkdirSync(incidentDir(cfg), { recursive: true, mode: 0o700 })
+  writeFileAtomic(join(incidentDir(cfg), incidentId + '.json'), JSON.stringify({
+    incidentId, fromMs, untilMs: park.resetsAtMs, identities: [...new Set([park.sourceIdentity, ...identities])].sort()
+  }))
+  appendLifecycleEvent(cfg.eventLogDir, { ev: 'account-park', incidentId, runtime: 'codex', account_key: key, resetAt: new Date(park.resetsAtMs).toISOString(), source: park.sourceIdentity, blocked_peers: blockedPeers.join(',') }, { env })
   return true
 }
 /** Observe expiry on the next supervisor tick (selection itself expires at the
@@ -150,4 +164,22 @@ export function clearAccountLimit(cfg: Config, cwd: string, runtime: string, env
   writeFileAtomic(pathFor(cfg, auth.key), JSON.stringify({ ...park, clearedAtMs: now }) + '\n')
   appendLifecycleEvent(cfg.eventLogDir, { ev: 'account-park-cleared', runtime, account_key: auth.key, reason: 'operator', blocked_peers: park.blockedPeers?.join(',') ?? '' }, { env })
   return auth.key
+}
+
+/** Service diagnostics to a model are expendable during an account outage.
+ * A later reset cannot turn an already suppressed status into a work item.
+ * This is NOT a route selector and is never applied to direct human input. */
+export function diagnosticBlocked(cfg: Config, personality: string, since: number, env: NodeJS.ProcessEnv, now=Date.now()): boolean {
+  const peer=readPeersIndex({env}).peers.find(p=>p.personality===personality)
+  if (!peer || peer.intelligence!=='artificial' || peer.runtime!=='codex') return false
+  if (activeCodexAccountPark(cfg,peer.cwd,now,env)) return true
+  const dir=incidentDir(cfg)
+  if (!existsSync(dir)) return false
+  try {
+    return readdirSync(dir).some(name=>{
+      if (!name.endsWith('.json')) return false
+      const x=JSON.parse(readFileSync(join(dir,name),'utf8'))
+      return x.fromMs<=now && since<x.untilMs && x.identities.includes('codex-'+personality)
+    })
+  } catch { return true }
 }

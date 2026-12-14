@@ -10,10 +10,12 @@
 // committed text rows; see repaint) — NOT a replay of the child's raw frames and NOT a SerializeAddon
 // dump, both of which corrupt scrollback for a relative-cursor, no-scroll-region TUI like claude.
 // @xterm/headless bundles under `bun build --compile` (pure JS; the Bun-native pty has no native addon).
+import { createHash, randomBytes } from 'node:crypto'
+import { NOTIFIER_ORIGIN_PROOF_ENV } from '../core/deliveryOrigin.ts'
 import { sameSlot } from '../lifecycle/assessment.ts'
 import { Terminal } from '@xterm/headless'
 import { SerializeAddon } from '@xterm/addon-serialize'
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { realpathSync, appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   BackpressureWriter,
@@ -30,7 +32,7 @@ import {
   stripQueries,
 } from './protocol.ts'
 import { formatEventLine } from '../storage/rotatelog.ts'
-import { attachedPath, geometryPath, inputProtocolPath, pidPath, pidStartToken, servePath, sockPath, writeGeometry, writePidFile } from './paths.ts'
+import { attachedPath, geometryPath, inputProtocolPath, notifierHostPath, readPidFile, pidPath, pidStartToken, servePath, sockPath, writeGeometry, writePidFile } from './paths.ts'
 import { claudeNativeSession, codexNativeSession, nativeMetrics, nativeIdle } from './nativeIdle.ts'
 import { opencodeControl } from '../opencode/control.ts'
 import { continuityRetirementPath, type ReloadReply } from './reload.ts'
@@ -130,6 +132,7 @@ interface PtyChild {
 }
 
 export interface SupervisorDaemonOptions {
+  notifierOriginHost?: true
   session: string
   runtime: string
   runDir: string
@@ -195,6 +198,13 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   else delete env.IAPEER_HOST_TOKEN
   delete env.TMUX
   delete env.TMUX_PANE
+  delete env.IAPEER_NOTIFIER_ORIGIN_FD
+  delete env[NOTIFIER_ORIGIN_PROOF_ENV]
+  // Generate AFTER reading the serving spec. Never serialize the raw proof in
+  // .serve.json or pass it to other runtimes.
+  const notifierProof = opts.notifierOriginHost && runtime === 'notifier' &&
+    ['notifier-watcher', 'notifier-timer'].includes(session) ? randomBytes(32).toString('hex') : undefined
+  if (notifierProof) env[NOTIFIER_ORIGIN_PROOF_ENV] = notifierProof
 
   // PANE-LOG (slice c): append the child's RAW output bytes to <logDir>/<identity>.log, byte-identical
   // to tmux `pipe-pane … 'cat >> <log>'`. The fd is opened once (append); every chunk is written as a
@@ -792,6 +802,20 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     },
   })
   writePidFile(runDir, session, process.pid) // В22 — `<pid> <startToken>` so a reused pid can't impersonate this session
+  const notifierMarker = notifierHostPath(runDir, session)
+  if (notifierProof && childToken) {
+    try {
+      const supervisor = readPidFile(runDir, session)
+      const binary = CMD[0] && Bun.which(CMD[0], { PATH: env.PATH, cwd: opts.cwd })
+      if (supervisor?.token && binary) {
+        writeFileAtomic(notifierMarker, JSON.stringify({
+          supervisorPid: process.pid, supervisorToken: supervisor.token,
+          childPid: child.pid, childToken, executable: realpathSync(binary),
+          proofHash: createHash('sha256').update(notifierProof).digest('hex'),
+        }) + '\n')
+      }
+    } catch { /* Older/unverifiable hosts keep sending without attribution. */ }
+  }
   writeGeometry(runDir, session, serveCols, serveRows) // initial geometry sidecar (= serve); updated on every real child resize
 
   let down = false
@@ -831,7 +855,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     } catch {
       /* */
     }
-    for (const f of [sock, pid, servePath(runDir, session), attachedMarker, geometryPath(runDir, session), inputProtocolPath(runDir, session)]) {
+    for (const f of [sock, pid, servePath(runDir, session), attachedMarker, geometryPath(runDir, session), inputProtocolPath(runDir, session), notifierMarker]) {
       try {
         unlinkSync(f)
       } catch {

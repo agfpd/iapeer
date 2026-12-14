@@ -11,6 +11,7 @@
 //
 // Files under cfg.stateDir: `<identity>.inflight.jsonl` (append) and `<identity>.orphans.jsonl`.
 import type { OpencodeInputRef } from '../opencode/control.ts'
+import { isDeliveryUuid, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { appendFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -23,6 +24,7 @@ export interface InflightEntry {
   nativeWindowStartMs?: number
   /** Continuation custody: report an interruption, never create a new submit. */
   neverReplay?: true
+  deliveryOrigin?: DeliveryOrigin
   /** A separate durable acceptance reconciler owns the unknown paste; this ledger never replays it. */
   pendingDeliveryId?: string
   explicitRuntime?: true
@@ -55,6 +57,7 @@ export const UNLANDED_AFTER_MS = 120_000
 export function inflightAcceptanceId(e: InflightEntry): string | undefined {
   if (e.pendingDeliveryId) return e.pendingDeliveryId
   if (e.runtime !== 'claude' || !e.unconfirmed) return undefined
+  if (isDeliveryUuid(e.deliveryOrigin?.deliveryId)) return e.deliveryOrigin.deliveryId
   const h = createHash('sha256').update(JSON.stringify([e.identity, e.id, e.ts])).digest('hex').slice(0, 32)
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
 }

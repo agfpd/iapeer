@@ -49,7 +49,7 @@ export async function deliverToHost(
   runDir: string,
   session: string,
   message: string,
-  opts: { submitDelayMs?: number } = {},
+  opts: { submitDelayMs?: number; valid?: () => boolean } = {},
 ): Promise<DeliverResult> {
   const sock = sockPath(runDir, session)
   if (!existsSync(sock)) return { ok: false, inputStarted: false, error: `no supervisor socket for "${session}"` }
@@ -77,6 +77,7 @@ export async function deliverToHost(
     const c = conn
     writer = new BackpressureWriter(b => c.write(b))
     const paste = `\x1b[200~${message}\x1b[201~` // bracketed paste — atomic, like paste-buffer -p
+    if (opts.valid && !opts.valid()) return { ok:false, inputStarted:false, error:'dispatch gate closed before paste' }
     inputStarted = true
     if (!writer.send(frame(FRAME_DATA, Buffer.from(paste, 'utf8')))) return { ok: false, error: 'socket dead during paste' }
     if (!(await drainFully(writer))) return { ok: false, error: 'paste not fully flushed (socket stalled)' }
