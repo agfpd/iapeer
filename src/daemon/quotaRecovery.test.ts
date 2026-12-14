@@ -162,7 +162,8 @@ if (process.argv[2] === 'app-server') {
   const emit = (row: unknown) => appendFileSync(path, JSON.stringify(row) + '\\n')
   emit({ type: 'session_meta', payload: { cwd: process.cwd(), id: 'new-native' } })
   process.stdin.setRawMode(true)
-  process.stdout.write('› Ask Codex to do anything\\r\\n')
+  // Real Codex paints its empty-composer suggestion dim; default foreground is a user draft.
+  process.stdout.write('› \\x1b[2mAsk Codex to do anything\\x1b[0m\\r\\n')
   let pending = ''
   for await (const chunk of process.stdin) {
     pending += String(chunk)

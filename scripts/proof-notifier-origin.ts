@@ -75,7 +75,7 @@ const who=path.basename(process.cwd()), file=path.join(process.env.CODEX_HOME,'s
 const emit=(x)=>fs.appendFileSync(file,JSON.stringify(x)+'\\n')
 emit({type:'session_meta',payload:{id:who,cwd:process.cwd()}})
 process.stdin.setRawMode(true);
-process.stdout.write('› Ask Codex to do anything\\r\\n');
+process.stdout.write('› \\x1b[2mAsk Codex to do anything\\x1b[0m\\r\\n');
 let buffer='';
 for await (const bytes of process.stdin) {
   buffer+=bytes.toString();
