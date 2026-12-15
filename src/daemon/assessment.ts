@@ -41,6 +41,7 @@ import {
   eligible,
   enabled,
   confirmedEvidence,
+  observeHistory,
   sameSlot,
   hour,
   keys,
@@ -317,7 +318,7 @@ async function offer(
   }
   save(dir, key(s.identity), a)
   save(dir, decisionKey(s), { ...plan, at: now, status: 'pending' })
-  const final = await confirmedEvidence(dir, s.personality)
+  const final = await confirmedEvidence(dir, s.personality, plan.source)
   const conf = enabled(dir)
   if (
     !conf ||
@@ -326,8 +327,7 @@ async function offer(
     !available(cfg, env, s, pending) ||
     lease.ready.hosting !== token(cfg, env, s.identity) ||
     clock(Date.now(), conf.timeZone).day !== plan.day ||
-    (plan.source === 'night' &&
-      (!sameSlot({ atMs: now, timeZone: conf.timeZone }, Date.now()) || Date.now() - final.global < 4 * hour))
+    (plan.source === 'night' && !sameSlot({ atMs: now, timeZone: conf.timeZone }, Date.now()))
   ) {
     drop(dir, decisionKey(s))
     drop(dir, key(s.identity))
@@ -404,6 +404,7 @@ async function reconcile(cfg: LifecycleConfig, env: Env, a: Active, pending: Pen
 export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pending): Promise<SuperviseOutcome[]> {
   const dir = cfg.assessmentDir
   if (!dir || !enabled(dir)) return superviseTick(cfg, { env })
+  observeHistory(dir, Date.now())
   const due = new Map<string, { from: number; reap: () => SuperviseOutcome }>()
   const results = superviseTick(cfg, {
     env,
@@ -465,11 +466,10 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
         if (!plan) return
         const tried = read<number>(dir, 'wake-attempt/' + id)
         if (tried && Date.now() - tried < 300000) return
-        const proof = await confirmedEvidence(dir, saved.personality)
+        const proof = await confirmedEvidence(dir, saved.personality, plan.source)
         if (
           !proof ||
           proof.owner !== plan.owner ||
-          Date.now() - proof.global < 4 * hour ||
           !eligible(dir, saved, false, Date.now())
         )
           return

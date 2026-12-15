@@ -88,8 +88,25 @@ irrespective of the wall-clock window. For 100000–250000 inclusive require
 positive routed work evidence in the last 12 hours. Local windows are
 01:00–05:00 and 06:00–10:00, inclusive to the minute (05:00:59.999
 and 10:00:59.999 are in; 05:01 and 10:01 are out). Never round the last
-input time: require four full hours of continuous, globally
-quiet observation. Space dispatches by at least five minutes from actual
+input time: require four full hours since the latest observed human input
+to **this personality**, across runtimes (Web and Telegram `byPeer`, direct
+natural route entry). A valid map without a prior entry records no observed
+input. Other peers, global activity, bridge uptime, restarts and heartbeats
+do not start or reset this clock. Missing or unhealthy evidence vetoes an
+offer, not elapsed time. On recovery use the updated maxima immediately,
+including delayed arrivals at bridge ingress. Apply the same rule at
+selection, before cold wake and at final dispatch in both windows.
+
+The daemon retains observed per-source maxima in `history/{web,telegram}.json`
+across passes and restarts. A fresh valid map dropping or lowering a known
+entry is actual regression: for that peer alone also require four hours
+from first detection or restoration of the previous maximum, whichever
+comes first. Repeated reads do not extend this guard. Health and live
+confirmation remain mandatory. This guard cannot recover input never seen
+by the daemon, or loss of both copies. Neither this guard nor the four-hour
+rule applies to the >250000 before-sleep path.
+
+Space dispatches by at least five minutes from actual
 submission, not from slot labels. The supervision tick can make them later.
 Do not start a backlog after either window. Skip refreshed contexts in the
 morning; an inconclusive primary may use the reserve once. Revalidate at

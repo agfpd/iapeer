@@ -124,39 +124,94 @@ interface Heartbeat {
   lastUserMs: number
   byPeer: Record<string, number>
 }
-export function evidence(dir: string, personality: string, now: number, live?: Map<string, Heartbeat>) {
-  let global = 0,
-    owner = 0
+const sources = ['web', 'telegram']
+function validHeartbeat(h: Heartbeat | undefined, source: string, now: number): h is Heartbeat {
   const valid = (t: number) => Number.isSafeInteger(t) && t >= 0 && t <= now
-  for (const source of ['web', 'telegram']) {
-    const h = live ? live.get(source) : read<Heartbeat>(dir, 'ingress/' + source)
-    if (
-      !h ||
-      h.v !== 1 ||
-      h.source !== source ||
-      !valid(h.updatedMs) ||
-      now - h.updatedMs > 45000 ||
-      !valid(h.healthySinceMs) ||
-      !h.healthySinceMs ||
-      h.healthySinceMs > h.updatedMs ||
-      !valid(h.lastUserMs) ||
-      h.lastUserMs > h.updatedMs ||
-      !h.byPeer ||
-      typeof h.byPeer !== 'object' ||
-      Array.isArray(h.byPeer) ||
-      Object.values(h.byPeer).some((t) => !valid(t) || t > h.lastUserMs)
-    )
-      return
-    global = Math.max(global, h.lastUserMs, h.healthySinceMs)
-    owner = Math.max(owner, h.byPeer[personality] ?? 0)
+  return !!h && h.v === 1 && h.source === source &&
+    valid(h.updatedMs) && now - h.updatedMs <= 45000 &&
+    valid(h.healthySinceMs) && h.healthySinceMs > 0 && h.healthySinceMs <= h.updatedMs &&
+    valid(h.lastUserMs) && h.lastUserMs <= h.updatedMs &&
+    !!h.byPeer && typeof h.byPeer === 'object' && !Array.isArray(h.byPeer) &&
+    Object.values(h.byPeer).every((t) => valid(t) && t <= h.lastUserMs)
+}
+
+// Only the daemon writes these files, synchronously. A loss is not a user
+// input: never feed its timestamp into session decisions or continuity.
+type History = Record<string, { max: number; lostAt?: number }>
+function remember(dir: string, h: Heartbeat, now: number) {
+  const key = 'history/' + h.source
+  const old = read<History>(dir, key)
+  if (old !== undefined && (!old || typeof old !== 'object' || Array.isArray(old))) throw Error('invalid history')
+  const history: History = Object.assign(Object.create(null), old)
+  let changed = false
+  for (const peer of new Set([...Object.keys(history), ...Object.keys(h.byPeer)])) {
+    if (!isValidName(peer)) continue
+    const prior = history[peer]
+    const value = Object.hasOwn(h.byPeer, peer) ? h.byPeer[peer]! : 0
+    if (prior !== undefined && (
+      !prior || !Number.isSafeInteger(prior.max) || prior.max <= 0 || prior.max > now ||
+      (prior.lostAt !== undefined &&
+        (!Number.isSafeInteger(prior.lostAt) || prior.lostAt < prior.max || prior.lostAt > now))
+    ))
+      throw Error('invalid history entry')
+    if (value > (prior?.max ?? 0) || (prior?.lostAt && value === prior.max)) {
+      history[peer] = { max: value }
+      changed = true
+    } else if (prior && value < prior.max && !prior.lostAt) {
+      prior.lostAt = now
+      changed = true
+    }
   }
-  for (const peer of keys(dir, 'natural')) {
-    const stamp = read<number>(dir, 'natural/' + peer)
-    if (!stamp || !valid(stamp)) return
-    global = Math.max(global, stamp)
-    if (peer === personality) owner = Math.max(owner, stamp)
+  if (changed) save(dir, key, history)
+  return history
+}
+
+// Observe healthy sources independently even outside the windows and when
+// no session qualifies. A broken ledger must not prevent ordinary idle reap.
+export function observeHistory(dir: string, now: number) {
+  for (const source of sources) {
+    try {
+      const h = read<Heartbeat>(dir, 'ingress/' + source)
+      if (validHeartbeat(h, source, now)) remember(dir, h, now)
+    } catch { /* scheduled evidence fails closed on the same error */ }
   }
-  return { global, owner }
+}
+
+// Read each file once. Compare nonce replies against those same snapshots,
+// not a later read that could have changed during validation.
+export function evidence(dir: string, personality: string, now: number, live?: Map<string, Heartbeat>, purpose?: Source) {
+  let owner = 0
+  let lostAt = 0
+  for (const source of sources) {
+    const h = read<Heartbeat>(dir, 'ingress/' + source)
+    if (!validHeartbeat(h, source, now)) return
+    if (live) {
+      const reply = live.get(source)
+      if (!validHeartbeat(reply, source, now) || reply.healthySinceMs !== h.healthySinceMs ||
+          reply.lastUserMs !== h.lastUserMs || reply.byPeer[personality] !== h.byPeer[personality]) return
+    }
+    if (Object.hasOwn(h.byPeer, personality)) owner = Math.max(owner, h.byPeer[personality]!)
+    if (purpose === 'night') {
+      try {
+        const entry = remember(dir, h, now)[personality]
+        if (entry) {
+          owner = Math.max(owner, entry.max)
+          lostAt = Math.max(lostAt, entry.lostAt ?? 0)
+        }
+      } catch {
+        return
+      }
+    }
+  }
+  if (!isValidName(personality)) return
+  for (const kind of ['natural', 'natural-fallback']) {
+    const stamp = read<number>(dir, kind + '/' + personality)
+    if (stamp === undefined) continue
+    if (!Number.isSafeInteger(stamp) || stamp <= 0 || stamp > now) return
+    owner = Math.max(owner, stamp)
+  }
+  if (purpose === 'night' && now - Math.max(owner, lostAt) < 4 * hour) return
+  return { owner }
 }
 export function eligible(dir: string, s: Sample, due: boolean, now: number) {
   const cfg = enabled(dir)
@@ -172,7 +227,7 @@ export function eligible(dir: string, s: Sample, due: boolean, now: number) {
   const source: Source = s.tokens > 250000 ? 'before-sleep' : 'night'
   if (source === 'before-sleep' && !due) return
   const { day, window } = clock(now, cfg.timeZone)
-  const times = evidence(dir, s.personality, now)
+  const times = evidence(dir, s.personality, now, undefined, source)
   if (!times) return
   const prior = read<Decision>(dir, decisionKey(s))
   if (
@@ -201,7 +256,6 @@ export function eligible(dir: string, s: Sample, due: boolean, now: number) {
     if (
       !Number.isSafeInteger(sent) ||
       !window ||
-      now - times.global < 4 * hour ||
       !Number.isSafeInteger(s.work) ||
       s.work <= 0 ||
       s.work > now ||
@@ -221,12 +275,13 @@ export function activeFor(cfg: LifecycleConfig, identity: string) {
 }
 export function noteNatural(dir: string, personality: string) {
   if (!enabled(dir) || !isValidName(personality)) return
+  const at = Date.now()
   try {
-    save(dir, 'natural/' + personality, Date.now())
+    save(dir, 'natural/' + personality, at)
   } catch {
-    // Never edit the operator switch or prevent the working message.
+    // A global "unknown" fallback loses the target under a per-peer clock.
     try {
-      save(dir, 'natural/unknown', Date.now())
+      save(dir, 'natural-fallback/' + personality, at)
     } catch {
       /* mandatory live bridge proof still applies */
     }
@@ -297,12 +352,12 @@ function challenge(dir: string, source: string): Promise<Heartbeat | undefined> 
   })
 }
 
-export async function confirmedEvidence(dir: string, personality: string) {
+export async function confirmedEvidence(dir: string, personality: string, purpose?: Source) {
   try {
     const [web, telegram] = await Promise.all([challenge(dir, 'web'), challenge(dir, 'telegram')])
     if (!web || !telegram || !enabled(dir)) return
     const now = Date.now()
-    const memory = evidence(
+    return evidence(
       dir,
       personality,
       now,
@@ -310,20 +365,8 @@ export async function confirmedEvidence(dir: string, personality: string) {
         ['web', web],
         ['telegram', telegram],
       ]),
+      purpose,
     )
-    const disk = evidence(dir, personality, now)
-    if (!memory || !disk || memory.global !== disk.global || memory.owner !== disk.owner) return
-    for (const h of [web, telegram]) {
-      const file = read<Heartbeat>(dir, 'ingress/' + h.source)
-      if (
-        !file ||
-        h.healthySinceMs !== file.healthySinceMs ||
-        h.lastUserMs !== file.lastUserMs ||
-        h.byPeer[personality] !== file.byPeer[personality]
-      )
-        return
-    }
-    return memory
   } catch {
     return
   }

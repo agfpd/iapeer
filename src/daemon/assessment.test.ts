@@ -12,6 +12,7 @@ import {
   enabled,
   hour,
   noteNatural,
+  observeHistory,
   read,
   save,
   type Sample,
@@ -130,7 +131,7 @@ test('Moscow: 01:00 → 05:00 and 06:00 → 10:00 require four full hours, never
         tokens: 100000,
       }
       const allowed = (now: number, last = input) => {
-        heartbeats(dir, now, last)
+        heartbeats(dir, now, last, { one: last })
         return !!eligible(dir, s, false, now)
       }
       expect(allowed(end - 1)).toBe(false)
@@ -173,7 +174,7 @@ test('fail closed, exact thresholds, clock from actual submission, session-scope
     expect(eligible(dir, s, false, now)).toBeUndefined()
     save(dir, 'last-offer', now - 300000)
     expect(eligible(dir, s, false, now)?.source).toBe('night')
-    heartbeats(dir, now, now - 4 * hour + 1)
+    heartbeats(dir, now, now - 4 * hour + 1, { one: now - 4 * hour + 1 })
     expect(eligible(dir, s, false, now)).toBeUndefined()
     const big = { ...s, tokens: 250001, work: 0 }
     expect(eligible(dir, big, true, now)?.source).toBe('before-sleep')
@@ -196,6 +197,68 @@ test('fail closed, exact thresholds, clock from actual submission, session-scope
     drop(dir, 'enabled')
     noteNatural(dir, 'one')
     expect(read(dir, 'natural/one')).toBeUndefined()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('per-peer clock: gap before/across threshold, restart, delayed ingress and independent loss guards', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'assessment-history-'))
+  try {
+    save(dir, 'enabled', { v: 1, enabled: true, timeZone: 'UTC' })
+    const edge = Date.UTC(2026, 11, 14, 2)
+    const input = edge - 4 * hour
+    const s: Sample = {
+      identity: 'codex-one', runtime: 'codex', personality: 'one', cwd: dir,
+      wokeAt: input, sessionId: 'native', sessionStart: input, terminal: input + 1,
+      work: input, idleFrom: input, tokens: 250000,
+    }
+    const beat = (now: number, web: number, tg: number, gap = false) => {
+      for (const [source, one] of [['web', web], ['telegram', tg]] as const) {
+        save(dir, 'ingress/' + source, {
+          v: 1, source, updatedMs: now, healthySinceMs: gap && source === 'telegram' ? 0 : now,
+          lastUserMs: now, byPeer: one ? { one, two: now } : { two: now },
+        })
+      }
+      observeHistory(dir, now)
+    }
+    const allows = (now: number) => !!eligible(dir, s, false, now)
+    beat(edge - 10000, input - 1, input)
+    beat(edge - 9000, input - 1, 0, true)
+    beat(edge - 1, input - 1, input)
+    expect(allows(edge - 1)).toBe(false)
+    beat(edge, input - 1, 0, true)
+    expect(allows(edge)).toBe(false)
+    expect(read(dir, 'history/telegram')).toMatchObject({ one: { max: input } })
+    save(dir, 'natural/two', edge)
+    beat(edge + 1, input - 1, input)
+    expect(allows(edge + 1)).toBe(true)
+    expect(allows(edge + 45002)).toBe(false)
+    beat(edge + 45003, input - 1, input)
+    expect(allows(edge + 45003)).toBe(true)
+    const lost = edge + 60000
+    beat(lost, 0, input)
+    expect(allows(lost)).toBe(false)
+    // A third peer has no observed human input and no history regression.
+    expect(eligible(dir, { ...s, personality: 'three', identity: 'codex-three' }, false, lost)).toBeDefined()
+    expect(eligible(dir, { ...s, tokens: 250001 }, true, lost)?.source).toBe('before-sleep')
+    beat(lost + 1, input - 1, input)
+    expect(allows(lost + 1)).toBe(true)
+    const loss = lost + 2
+    beat(loss, input - 2, input)
+    beat(loss + 4 * hour - 1, input - 2, input)
+    expect(allows(loss + 4 * hour - 1)).toBe(false)
+    const reserve = loss + 4 * hour
+    beat(reserve, input - 2, input)
+    expect(allows(reserve)).toBe(true)
+    expect(read(dir, 'history/web')).toMatchObject({ one: { max: input - 1, lostAt: loss } })
+    save(dir, 'natural/one', reserve - 4 * hour + 1)
+    expect(allows(reserve)).toBe(false)
+    expect(allows(reserve + 1)).toBe(true)
+    beat(reserve + 2, input - 2, reserve + 2)
+    expect(allows(reserve + 2)).toBe(false)
+    beat(reserve + 3, reserve + 3, input)
+    expect(allows(reserve + 3)).toBe(false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -233,7 +296,7 @@ process.stdin.on('data',chunk=>{
   else setTimeout(()=>{end(0);state('idle')},50)
 })
 `
-for (const mode of ['keep', 'park', 'night', 'arrival', 'matched', 'other', 'timeout'])
+for (const mode of ['keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matched', 'other', 'timeout'])
   test(
     'fenced assessment ' + mode + ' without model access',
     async () => {
@@ -242,7 +305,7 @@ for (const mode of ['keep', 'park', 'night', 'arrival', 'matched', 'other', 'tim
         home = join(root, 'home'),
         identity = 'claude-one',
         personality = 'one'
-      const cold = ['night', 'matched', 'other'].includes(mode)
+      const cold = ['night', 'delayed', 'busy', 'matched', 'other'].includes(mode)
       const env = {
         PATH: process.env.PATH,
         HOME: home,
@@ -258,7 +321,8 @@ for (const mode of ['keep', 'park', 'night', 'arrival', 'matched', 'other', 'tim
       }
       const cfg = loadLifecycleConfig(env),
         dir = cfg.assessmentDir!
-      const run = () => assessmentPass(cfg, env, () => false)
+      let busy = false
+      const run = () => assessmentPass(cfg, env, () => busy)
       let close: (() => void) | undefined
       const id = '11111111-1111-4111-8111-111111111111'
       const text = () => readFileSync(join(home, '.claude/projects', transcriptSlug(cwd), id + '.jsonl'), 'utf8')
@@ -296,15 +360,38 @@ for (const mode of ['keep', 'park', 'night', 'arrival', 'matched', 'other', 'tim
         }
         save(dir, 'enabled', { v: 1, enabled: true, timeZone: zone(13) })
         heartbeats(dir, now)
-        close = await bridges(dir)
+        let probes = 0
+        close = await bridges(dir, (source, h) => {
+          if (source !== 'telegram' || ++probes !== 2) return h
+          if (mode === 'busy') busy = true
+          if (mode !== 'delayed') return h
+          // A queued own message is accounted only at the final live probe.
+          const next = { ...h, lastUserMs: h.updatedMs, byPeer: { ...h.byPeer, one: h.updatedMs } }
+          save(dir, 'ingress/telegram', next)
+          return next
+        })
         save(dir, 'work/' + identity, now - 15000)
         await run()
         if (cold) {
           expect(hasIdleReaped(cfg, identity)).toBe(true)
           await Bun.sleep(500)
           save(dir, 'enabled', { v: 1, enabled: true, timeZone: zone(2) })
+          const restart = Date.now()
+          heartbeats(dir, restart, restart, { one: now - 4 * hour, two: restart })
+          for (const source of ['web', 'telegram']) {
+            const key = 'ingress/' + source
+            save(dir, key, { ...read<object>(dir, key), healthySinceMs: restart })
+          }
+          save(dir, 'natural/two', restart)
           await run()
           expect(readFileSync(join(home, 'argv'), 'utf8')).toContain('"--resume","' + id + '"')
+          if (mode === 'delayed' || mode === 'busy') {
+            expect(probes).toBe(2)
+            expect(text()).not.toContain('iapeer assessment v1')
+            expect(read(dir, 'active/' + identity)).toBeUndefined()
+            expect(hasIdleReaped(cfg, identity)).toBe(true)
+            return
+          }
         }
         await Bun.sleep(250)
         const a = read<Active>(dir, 'active/' + identity)
