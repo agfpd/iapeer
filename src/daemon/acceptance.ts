@@ -24,7 +24,8 @@ function iapOrigin(message: string) {
   try { return decodeEnvelope(message.slice(at)) } catch { return undefined }
 }
 function alive(pid: number, token: string | null): boolean {
-  try { process.kill(pid, 0) } catch { return false }
+  // Permission or transient probe errors are not proof of death.
+  try { process.kill(pid, 0) } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH' }
   return token === null || (pidStartToken(pid) ?? token) === token
 }
 export function acceptanceEvent(r: AcceptanceRecord): string {
@@ -93,21 +94,26 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       if (now - r.updatedAt > FINAL_KEEP_MS) rmSync(acceptancePath(opts.runDir, r.id), { force: true })
       continue
     }
-    if (r.status === 'sending' && now - r.createdAt < ACCEPTANCE_ALERT_AFTER_MS && isAlive(r.writerPid, r.writerToken)) continue
+    if (r.status === 'prepared' || r.status === 'sending') {
+      if ((r.status === 'prepared' || now - r.createdAt < ACCEPTANCE_ALERT_AFTER_MS)
+        && isAlive(r.writerPid, r.writerToken)) continue
+      // listAcceptance took a snapshot BEFORE this liveness check. A CLI
+      // writer can finish and exit in between. Never overwrite its later
+      // checkpoint or notify from a stale one; the next pass owns changes.
+      const current = readAcceptance(opts.runDir, r.id)
+      if (!current || current.resolution || current.status !== r.status ||
+        current.writerPid !== r.writerPid || current.writerToken !== r.writerToken ||
+        current.updatedAt !== r.updatedAt || current.createdAt !== r.createdAt) continue
+    }
     const previous = r.status
     const previousDeadSince = r.deadSince
-    if (r.status === 'prepared') {
-      if (isAlive(r.writerPid, r.writerToken)) continue // preparation may still enter send
-      r.status = 'failed'; r.managed = true; r.reason = 'writer died before paste boundary'
-      r.updatedAt = now; writeAcceptance(opts.runDir, r)
-      appendDeliveryEvent(opts.logDir, { ev: 'delivery-acceptance', id: r.id, to: r.identity, outcome: r.status, ...deliveryOriginFields(r.deliveryOrigin) })
-    }
     if (!['delivered', 'failed'].includes(r.status)) {
       const receipt = runtime === 'claude' ? {
         landed: () => deliveryLanded({ runtime, personality, cwd: r.cwd, ts: r.createdAt, rendered: r.message }, { ...opts.env, HOME: r.home }),
       } : codexReceiptBaseline(r.home, r.cwd, r.message, r.snapshot)
       r.managed = true
       if (receipt.landed()) { r.status = 'delivered'; r.reason = 'native user-input receipt' }
+      else if (r.status === 'prepared') { r.status = 'failed'; r.reason = 'writer died before paste boundary' }
       else {
         const allNativeDead = r.embeddedNative === true && !!r.nativeProcesses?.length && r.nativeProcesses.every(p => !isAlive(p.pid, p.token))
         if (allNativeDead) r.deadSince ??= now
