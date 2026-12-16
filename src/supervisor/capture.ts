@@ -1,5 +1,6 @@
-import { frame, FRAME_DATA, FRAME_RESIZE, makeFramer, sizePayload } from './protocol.ts'
-import { readGeometry, sockPath } from './paths.ts'
+import { existsSync, readFileSync } from 'node:fs'
+import { frame, FRAME_VIEWPORT, VIEWPORT_CAPABILITY, FRAME_DATA, FRAME_RESIZE, makeFramer, sizePayload } from './protocol.ts'
+import { attachedPath, inputProtocolPath, readGeometry, sockPath } from './paths.ts'
 
 /** Read the running host's OWN emulator, never the shared cross-session pane-log.
  * Legacy hosts already implement same-size attach: no resize or input is sent to the child. */
@@ -9,6 +10,11 @@ export async function captureHostViewport(runDir: string, session: string): Prom
 
 /** One consistent emulator snapshot, including styled composer occupancy (dim ghost text is empty). */
 export async function captureHostState(runDir: string, session: string): Promise<{ text: string; composerOccupied: boolean } | null> {
+  let direct = false
+  if (session.startsWith('codex-') && !existsSync(attachedPath(runDir, session))) {
+    try { direct = readFileSync(inputProtocolPath(runDir, session), 'utf8').split('\n').includes(VIEWPORT_CAPABILITY) }
+    catch { /* legacy host */ }
+  }
   const geometry = readGeometry(runDir, session)
   if (!geometry) return null
   const { cols, rows } = geometry
@@ -27,17 +33,28 @@ export async function captureHostState(runDir: string, session: string): Promise
     }
     const deadline = setTimeout(finish, 1500)
     const consume = makeFramer((type, payload) => {
+      if (direct) {
+        if (type === FRAME_VIEWPORT) chunks.push(payload)
+        finish()
+        return
+      }
       if (type !== FRAME_DATA) return
       chunks.push(Buffer.from(payload))
       clearTimeout(quiet)
       quiet = setTimeout(finish, 80)
     })
     Bun.connect({ unix: sockPath(runDir, session), socket: {
-      open(s) { s.write(frame(FRAME_RESIZE, sizePayload(cols, rows))) },
+      open(s) { s.write(direct ? frame(FRAME_VIEWPORT, '') : frame(FRAME_RESIZE, sizePayload(cols, rows))) },
       data(_s, data) { consume(data) }, close() { finish() }, error() { finish() }, connectError() { finish() },
     } }).then(s => { conn = s; if (settled) s.end() }).catch(finish)
   })
   if (!bytes) return null
+  if (direct) {
+    try {
+      const state = JSON.parse(bytes.toString('utf8'))
+      return typeof state?.text === 'string' && typeof state.composerOccupied === 'boolean' ? state : null
+    } catch { return null }
+  }
   const { Terminal } = await import('@xterm/headless')
   const { modelToPlainText, composerOccupancyFromModel } = await import('./render.ts')
   const term = new Terminal({ cols, rows, allowProposedApi: true })

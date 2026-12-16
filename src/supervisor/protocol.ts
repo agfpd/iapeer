@@ -13,6 +13,9 @@ export const FRAME_RESIZE = 1
 export const FRAME_RELOAD = 2
 export const FRAME_INPUT_ACK = 3
 export const FRAME_ERROR = 4
+// One read-only request → one JSON viewport, never a live output subscription.
+export const FRAME_VIEWPORT = 5
+export const VIEWPORT_CAPABILITY = 'viewport-v1'
 
 export function frame(type: number, payload: Buffer | string): Buffer {
   const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload)

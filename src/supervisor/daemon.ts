@@ -23,6 +23,8 @@ import {
   FRAME_RESIZE,
   FRAME_RELOAD,
   FRAME_INPUT_ACK,
+  FRAME_VIEWPORT,
+  VIEWPORT_CAPABILITY,
   FRAME_ERROR,
   capabilityResponses,
   frame,
@@ -38,7 +40,7 @@ import { opencodeControl } from '../opencode/control.ts'
 import { continuityRetirementPath, type ReloadReply } from './reload.ts'
 import { writeFileAtomic } from '../storage/index.ts'
 import { newStabilityGate, nagSignature, nextBootAction, nextNagAction, signatureStable, type BootPredicates, type NagPredicate } from './boot.ts'
-import { modelToPlainText } from './render.ts'
+import { composerOccupancyFromModel, modelToPlainText } from './render.ts'
 import { codexAdapter } from '../launch/adapters/codex.ts'
 import { claudeAdapter } from '../launch/adapters/claude.ts'
 import { approvalModeOf, readPeerProfile, type ApprovalMode } from '../identity/index.ts'
@@ -735,9 +737,40 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
       }
       return
     }
-    if (fence && (type === FRAME_DATA || type === FRAME_RESIZE)) {
+    if (fence && (type === FRAME_DATA || type === FRAME_RESIZE || type === FRAME_VIEWPORT)) {
       s.write(frame(FRAME_ERROR, 'session is reloading; retry shortly'))
       s.end()
+      return
+    }
+    if (type === FRAME_VIEWPORT) {
+      // Stay unpainted: no geometry change, .attached marker, history or live stream.
+      // Keep the observation window but don't reset it on spinner/status paints.
+      const input = inputSeq
+      const width = cols, height = rows
+      const sample = async () => {
+        let previous: string | undefined
+        while (clients.has(s)) {
+          const seq = writeSeq
+          await writeChain
+          if (seq !== writeSeq) continue // never use a partially drained emulator
+          if (!clients.has(s)) return
+          if (fence || painted.size || inputSeq !== input || cols !== width || rows !== height) return s.end()
+          const text = modelToPlainText(xterm, cols, rows)
+          const composerOccupied = composerOccupancyFromModel(xterm, cols, rows, runtime)
+          // Don't sample a transient empty or half-redrawn draft. Only unrelated
+          // paints may change between observations. The client bounds the wait.
+          const prompt = text.split('\n').findLast(line => line.trimStart().startsWith('›'))
+          const key = JSON.stringify([prompt, composerOccupied])
+          if (key !== previous) {
+            previous = key
+            await Bun.sleep(80)
+            continue
+          }
+          sendClient(s, frame(FRAME_VIEWPORT, JSON.stringify({ text, composerOccupied })))
+          return
+        }
+      }
+      void sample().catch(() => s.end())
       return
     }
     if (type === FRAME_DATA) {
@@ -762,7 +795,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   } catch {
     /* */
   }
-  writeFileSync(inputProtocolPath(runDir, session), String(process.pid), { mode: 0o600 })
+  writeFileSync(inputProtocolPath(runDir, session), runtime === 'codex' ? `${process.pid}\n${VIEWPORT_CAPABILITY}` : String(process.pid), { mode: 0o600 })
   const server = Bun.listen({
     unix: sock,
     socket: {
