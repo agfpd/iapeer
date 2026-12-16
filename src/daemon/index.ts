@@ -113,7 +113,7 @@ export function resolveCallerFromHeader(value: string | undefined, index: PeersI
 // turn — confirmed live: an agent saw the identical roster twice. The
 // description stays light: purpose + parameter semantics only; the model gets the
 // roster from its system prompt. The MCP server-level `instructions` field carries
-// EXACTLY ONE cross-cutting behavioral rule (the owner-approved no-empty-acks guide,
+// the owner-approved rules (no-empty-acks and no redundant recap,
 // SERVER_INSTRUCTIONS) — it loads ONCE per session at initialize (not per turn), so it
 // is cheap; it deliberately does NOT restate the roster/doctrine (that lives in the
 // system prompt — duplicating it here is the mistake this note warns of). Static.
@@ -129,10 +129,11 @@ export function buildSendDescription(): string {
 
 // MCP server-level `instructions` — returned in the initialize result, loaded ONCE
 // per session (NOT per turn like the tool description), so it is the cheap home for
-// a single cross-cutting behavioral rule. VERBATIM owner-approved (no-empty-acks):
+// cross-cutting behavioral rules. VERBATIM owner-approved:
 // keep the wording exact; do NOT expand it into doctrine/roster (see the note above).
 export const SERVER_INSTRUCTIONS =
-  'Reply only when a message needs one — a question, task, request, or awaited result. Skip bare acks/FYIs/thanks; they just loop. Silence is the right reply when nothing is asked.'
+  'Reply only when a message needs one — a question, task, request, or awaited result. Skip bare acks/FYIs/thanks; they just loop. Silence is the right reply when nothing is asked.' +
+  '\nЕсли полный ответ уже отправлен адресату через send_to_peer и работа закончена, заверши ход без пересказа. Если осталась работа, продолжай'
 
 // The daemon serves the AGENT exactly ONE MCP tool: send_to_peer. list_online_peers
 // is DEPRECATED by contract (docs/Примитивы и CLI: "list_online_peers УПРАЗДНЁН —

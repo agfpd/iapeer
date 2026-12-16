@@ -286,7 +286,8 @@ describe('server instructions (no-empty-acks, FU7)', () => {
   // the text Arthur signed off on.
   test('SERVER_INSTRUCTIONS is the exact approved text', () => {
     expect(SERVER_INSTRUCTIONS).toBe(
-      'Reply only when a message needs one — a question, task, request, or awaited result. Skip bare acks/FYIs/thanks; they just loop. Silence is the right reply when nothing is asked.',
+      'Reply only when a message needs one — a question, task, request, or awaited result. Skip bare acks/FYIs/thanks; they just loop. Silence is the right reply when nothing is asked.' +
+      '\nЕсли полный ответ уже отправлен адресату через send_to_peer и работа закончена, заверши ход без пересказа. Если осталась работа, продолжай',
     )
   })
 

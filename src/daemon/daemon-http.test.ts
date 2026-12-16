@@ -14,7 +14,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { CALLER_HEADER, startDaemon, type DaemonHandle } from './index.ts'
+import { CALLER_HEADER, SERVER_INSTRUCTIONS, startDaemon, type DaemonHandle } from './index.ts'
 
 let root: string
 let daemon: DaemonHandle
@@ -54,7 +54,9 @@ async function connect(identity?: string): Promise<Client> {
 describe('daemon over SDK StreamableHTTP (real MCP client)', () => {
   test('a real SDK client completes the initialize handshake and lists the tool-set', async () => {
     const client = await connect('claude-boris')
+    expect(client.getInstructions()).toBe(SERVER_INSTRUCTIONS)
     const { tools } = await client.listTools()
+    for (const rule of SERVER_INSTRUCTIONS.split('\n')) expect(JSON.stringify(tools)).not.toContain(rule)
     // ONLY send_to_peer — list_online_peers is deprecated by contract (no extra
     // agent-facing tool; liveness is the CLI `list` verb).
     expect(tools.map(t => t.name).sort()).toEqual(['send_to_peer'])
@@ -67,6 +69,7 @@ describe('daemon over SDK StreamableHTTP (real MCP client)', () => {
     // OFFLINE error (not an identity rejection): the target offlinepeer is dead.
     const ok = await connect('claude-boris')
     const okRes = await ok.callTool({ name: 'send_to_peer', arguments: { personality: 'offlinepeer', message: 'hi' } })
+    for (const rule of SERVER_INSTRUCTIONS.split('\n')) expect(JSON.stringify(okRes)).not.toContain(rule)
     expect(okRes.isError).toBe(true)
     expect((okRes.content as any)[0].text).not.toMatch(/unknown caller/)
     expect((okRes.content as any)[0].text).toMatch(/offline/)
