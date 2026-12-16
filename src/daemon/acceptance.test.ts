@@ -271,3 +271,82 @@ test('codex records never take the claude not-landed path', async () => {
     expect(asked).toBe(0); expect(x.read().status).toBe('unresolved')
   } finally { rmSync(x.root, { recursive: true, force: true }) }
 })
+
+for (const initial of ['prepared', 'sending'] as const) {
+  for (const final of ['delivered', 'rejected', 'pending'] as const) {
+    test(`writer finishes ${initial} → ${final} between scan and death check: preserve its checkpoint`, async () => {
+      const x = fixture()
+      try {
+        const r = x.r
+        r.message += '\n[iapeer deliveryId=' + r.id + ']'
+        writeAcceptance(x.opts.runDir, { ...r, status: initial, managed: undefined })
+        let exited = false
+        await processAcceptance({ ...x.opts, now: 1000, processAlive: pid => {
+          expect(pid).toBe(r.writerPid)
+          if (!exited) {
+            writeAcceptance(x.opts.runDir, { ...r, status: 'sending' })
+            if (final === 'delivered') appendFileSync(x.p, JSON.stringify({ type: 'response_item',
+              payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: r.message }] } }) + '\n')
+            writeAcceptance(x.opts.runDir, { ...r, status: final, managed: final === 'pending', updatedAt: 1500 })
+            exited = true
+          }
+          return false
+        } })
+        expect(exited).toBe(true)
+        expect(x.read()).toMatchObject({ status: final, managed: final === 'pending', updatedAt: 1500 })
+        expect(x.sent).toHaveLength(0)
+        if (final === 'pending') {
+          await processAcceptance({ ...x.opts, now: 130000, processAlive: () => false })
+          expect(x.read().status).toBe('unresolved')
+        }
+      } finally { rmSync(x.root, { recursive: true, force: true }) }
+    })
+  }
+}
+
+test('a dead prepared writer cannot contradict a matching native user receipt', async () => {
+  const x = fixture()
+  try {
+    x.r.message += '\n[iapeer deliveryId=' + x.r.id + ']'
+    writeAcceptance(x.opts.runDir, { ...x.r, status: 'prepared' })
+    appendFileSync(x.p, JSON.stringify({ type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: x.r.message }] } }) + '\n')
+    await processAcceptance({ ...x.opts, now: 1000, processAlive: () => false })
+    expect(x.read().status).toBe('delivered')
+    expect(x.sent.map(r => JSON.parse(r.message).outcome)).toEqual(['delivered'])
+    expect(readFileSync(join(x.root, 'delivery.log'), 'utf8')).not.toContain('outcome=failed')
+  } finally { rmSync(x.root, { recursive: true, force: true }) }
+})
+
+test('writer dies after advancing prepared to sending: unknown, not a pre-paste refusal', async () => {
+  const x = fixture()
+  try {
+    writeAcceptance(x.opts.runDir, { ...x.r, status: 'prepared' })
+    await processAcceptance({ ...x.opts, now: 1000, processAlive: () => {
+      writeAcceptance(x.opts.runDir, { ...x.r, status: 'sending' }) // updatedAt unchanged, as in beforeSend
+      return false
+    } })
+    expect(x.read().status).toBe('sending')
+    expect(x.sent).toHaveLength(0)
+    await processAcceptance({ ...x.opts, now: 2000, processAlive: () => false })
+    expect(x.read().status).toBe('unresolved')
+    expect(x.sent.map(r => JSON.parse(r.message).outcome)).toEqual(['unresolved', 'unresolved'])
+  } finally { rmSync(x.root, { recursive: true, force: true }) }
+})
+
+test('a quote and another delivery of the same envelope do not mask real pre-paste death', async () => {
+  const x = fixture()
+  try {
+    const message = x.r.message + '\n[iapeer deliveryId=' + x.r.id + ']'
+    writeAcceptance(x.opts.runDir, { ...x.r, message, status: 'prepared' })
+    for (const role of ['assistant', 'user']) {
+      const text = role === 'user' ? message.replace(x.r.id, randomUUID()) : message
+      appendFileSync(x.p, JSON.stringify({ type: 'response_item',
+        payload: { type: 'message', role, content: [{ type: 'input_text', text }] } }) + '\n')
+    }
+    for (const now of [1000, 2000]) await processAcceptance({ ...x.opts, now, processAlive: () => false })
+    expect(x.read().status).toBe('failed')
+    expect(x.sent.map(r => JSON.parse(r.message).outcome)).toEqual(['failed', 'failed'])
+    expect(x.sent.map(r => r.personality)).toEqual(['sender', 'operator'])
+  } finally { rmSync(x.root, { recursive: true, force: true }) }
+})
