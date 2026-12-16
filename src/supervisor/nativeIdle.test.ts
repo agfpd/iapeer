@@ -1,5 +1,9 @@
-import { expect, test } from 'bun:test'
-import { contextSample, strictClaudeIdle, strictCodexIdle } from './nativeIdle.ts'
+import { expect, spyOn, test } from 'bun:test'
+import * as childProcess from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { codexNativeSession, contextSample, strictClaudeIdle, strictCodexIdle } from './nativeIdle.ts'
+
 const line = (r: unknown) => JSON.stringify(r) + '\n'
 test('Claude destructive gate is timestamp-aware, excludes sidechains and refuses unknown/null stop reasons', () => {
   const user = line({ type: 'user', timestamp: '2026-10-18T12:00:01Z', message: { content: 'input' } })
@@ -28,4 +32,32 @@ test('continuity uses a native per-call footprint, invalidated on compact or mis
   const msg = line({ type: 'assistant', message: { usage: { input_tokens: 2, output_tokens: 3, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 } } })
   expect(contextSample('claude', msg + line({ type: 'assistant', isSidechain: true }))).toBe(20)
   expect(contextSample('claude', msg + line({ subtype: 'compact_boundary' }))).toBeUndefined()
+})
+
+test('Codex requires successful enumeration even with one convincing open rollout', () => {
+  const root = realpathSync(mkdtempSync('/tmp/assessment-enum-'))
+  const spawn = spyOn(childProcess, 'spawnSync')
+  try {
+    const dir = join(root, '.codex/sessions')
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'lab.jsonl')
+    writeFileSync(file, line({ type: 'session_meta', payload: { id: 'lab', cwd: root } }))
+    const complete = { pid: 123, output: [], stdout: 'p123\nn' + file + '\n', stderr: '', status: 0, signal: null }
+    const inspect = (result: childProcess.SpawnSyncReturns<string>) => {
+      spawn.mockReturnValueOnce(result)
+      return codexNativeSession(123, root, { HOME: root })?.meta.payload.id
+    }
+    expect(inspect(complete)).toBe('lab')
+    expect(inspect({ ...complete, status: 1 })).toBeUndefined()
+    expect(inspect({ ...complete, status: null, signal: 'SIGTERM', error: new Error('timeout') })).toBeUndefined()
+    expect(inspect({ ...complete, status: null })).toBeUndefined()
+    expect(inspect({ ...complete, signal: 'SIGTERM' })).toBeUndefined()
+    expect(inspect({ ...complete, error: new Error('buffer exceeded') })).toBeUndefined()
+    expect(inspect({ ...complete, stdout: complete.stdout + 'n/truncated' })).toBeUndefined()
+    expect(inspect({ ...complete, stderr: 'incomplete listing' })).toBeUndefined()
+    expect(inspect({ ...complete, stdout: complete.stdout + 'n' + dir + '/other.jsonl\n' })).toBeUndefined()
+  } finally {
+    spawn.mockRestore()
+    rmSync(root, { recursive: true, force: true })
+  }
 })

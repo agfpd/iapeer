@@ -87,7 +87,10 @@ export function codexNativeSession(childPid: number, cwd: string, env: NodeJS.Pr
     // The runtime holds its own rollout open. Neither APFS iteration order nor mtime identifies
     // that rollout safely. No open rollout / several rollouts -> no destructive action.
     const r = spawnSync('/usr/sbin/lsof', ['-Fn', '-a', '-p', String(childPid)], { encoding: 'utf8', timeout: 1000 })
-    const files = [...new Set((r.stdout ?? '').split('\n').filter(l => l.startsWith(`n${join(base, 'sessions')}/`) && l.endsWith('.jsonl')).map(l => l.slice(1)))]
+    // A failed or interrupted lsof can leave one plausible rollout in a
+    // partial listing. Warnings can also indicate incomplete enumeration.
+    if (r.status !== 0 || r.signal || r.error || r.stderr?.trim() || !r.stdout?.endsWith('\n')) return
+    const files = [...new Set(r.stdout.split('\n').filter(l => l.startsWith(`n${join(base, 'sessions')}/`) && l.endsWith('.jsonl')).map(l => l.slice(1)))]
     if (files.length !== 1) return
     const meta = JSON.parse(readFirstLine(files[0]!) ?? '{}')
     if (meta.type !== 'session_meta' || typeof meta.payload?.cwd !== 'string' || canonical(meta.payload.cwd) !== canonical(cwd) || typeof meta.payload?.id !== 'string') return
