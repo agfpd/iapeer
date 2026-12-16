@@ -143,3 +143,14 @@ No message bodies or token-saving estimates. Test with `bun run test`;
 the assessment fixtures use byte readers, local sockets and recorded native
 event shapes, not models. Human-visible continuity across multiple sessions
 and the value of preserved nuances require real work, not a fixture.
+
+Exact service resumes retain `ev=wake cause=attach` with `source=assessment`.
+In lifecycle.log, `ev=assessment-skip` is **not** a submission count.
+`stage=ingress-lock|wake-lock reason=busy` means nonblocking acquisition
+lost contention, not a failed assessment or proof of who owns the lock.
+These checks can precede window eligibility. Exceptions use `reason=error`
+with a bounded error category, never raw exception text or names. Cold
+resume skips also identify the preview and report the wake, native fence,
+sample or offer check. A pending fence is not proof of a busy model.
+An unsubmitted preview can return to sleep on reconciliation and wake
+again after the five-minute attempt guard; this is not a submission retry.

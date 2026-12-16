@@ -401,6 +401,20 @@ async function reconcile(cfg: LifecycleConfig, env: Env, a: Active, pending: Pen
   }
 }
 
+// Exceptions can originate in providers. Never serialize their name, message,
+// path, stack or an arbitrary code (even getters can throw).
+function safeError(e: unknown): string {
+  try {
+    const code = (e as NodeJS.ErrnoException)?.code
+    if (code && ['ELOCKED', 'ECOMPROMISED', 'ERELEASED', 'EACCES', 'EPERM', 'ENOENT', 'ENOTDIR',
+      'EISDIR', 'ENOSPC', 'EROFS', 'EIO', 'EMFILE', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET'].includes(code))
+      return code
+    if (e instanceof SyntaxError) return 'syntax'
+    if (e instanceof TypeError) return 'type'
+  } catch {}
+  return 'unexpected'
+}
+
 export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pending): Promise<SuperviseOutcome[]> {
   const dir = cfg.assessmentDir
   if (!dir || !enabled(dir)) return superviseTick(cfg, { env })
@@ -420,14 +434,34 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
   for (const id of ids) {
     const d = due.get(id)
     let candidate: Sample | undefined
+    let stage = 'scan'
+    const busy = Symbol()
+    // Only acquisition contention is benign. A nested body or release
+    // failure must propagate, even if it also carries ELOCKED.
+    const locked = async (target: string, body: string, fn: () => Promise<void>) => {
+      const kind = target === id ? 'wake' : 'ingress'
+      stage = kind + '-lock'
+      let entered = false
+      try {
+        await withWakeLock(quiet, target, async () => {
+          entered = true
+          stage = body
+          await fn()
+          stage = kind + '-release'
+        })
+      } catch (e) {
+        if (!entered && safeError(e) === 'ELOCKED') throw busy
+        throw e
+      }
+    }
     try {
       if (!parseSessionName(id) || !enabled(dir)) continue
-      await withWakeLock(quiet, id + '.ingress', async () => {
+      await locked(id + '.ingress', 'select', async () => {
         const active = activeFor(cfg, id)
-        if (active) return withWakeLock(quiet, id, () => reconcile(cfg, env, active, pending))
+        if (active) return locked(id, 'reconcile', () => reconcile(cfg, env, active, pending))
         const s = byId.get(id)
         if (s)
-          return withWakeLock(quiet, id, async () => {
+          return locked(id, 'live', async () => {
             const conf = enabled(dir)
             const now = Date.now()
             const work = read<number>(dir, 'work/' + id)
@@ -452,6 +486,7 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
               lease.close()
             }
           })
+        stage = 'sleeping'
         const saved = read<Sample & { park: string }>(dir, sleeping(id))
         if (
           !saved ||
@@ -485,6 +520,7 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
         }
         save(dir, 'wake-attempt/' + id, Date.now())
         save(dir, key(id), preview)
+        stage = 'resume'
         const wake = await wakeOrSpawn(
           {
             personality: saved.personality,
@@ -502,32 +538,44 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
           { cfg, env },
         )
         if (wake.status !== 'READY' || !wake.woke) {
+          appendLifecycleEvent(cfg.eventLogDir, {
+            ev: 'assessment-skip', identity: id, assessment: preview.id, stage,
+            reason: wake.status === 'READY' ? 'already-live' : 'wake-failed',
+          }, { env })
           drop(dir, key(id))
           return
         }
         preview.hosting = token(cfg, env, id) ?? undefined
         save(dir, key(id), preview)
-        await withWakeLock(quiet, id, async () => {
+        await locked(id, 'resume-fence', async () => {
           const lease = await fenceHost(cfg.supervisorRunDir!, id, false, false, true)
           try {
+            stage = 'resume-check'
             const m = measured(cfg, env, saved, lease.ready, saved.idleFrom)
-            if (
-              m &&
-              m.sessionId === saved.sessionId &&
-              m.terminal === saved.terminal &&
-              m.tokens === saved.tokens &&
-              (await offer(cfg, env, m, false, lease, pending, preview))
-            )
-              return
+            let reason: string
+            if (!lease.ready.ok) reason = lease.ready.pending ? 'fence-pending' : 'fence-failed'
+            else if (!m) reason = 'no-sample'
+            else if (m.sessionId !== saved.sessionId || m.terminal !== saved.terminal || m.tokens !== saved.tokens)
+              reason = 'sample-changed'
+            else {
+              stage = 'resume-offer'
+              if (await offer(cfg, env, m, false, lease, pending, preview)) return
+              reason = 'offer-declined'
+            }
+            appendLifecycleEvent(cfg.eventLogDir, {
+              ev: 'assessment-skip', identity: id, assessment: preview.id, stage, reason,
+            }, { env })
+            stage = 'restore-sleep'
             if (lease.ready.ok && (await restoreSleep(cfg, env, saved, lease))) drop(dir, key(id))
           } finally {
             lease.close()
           }
         })
       })
+      stage = 'reap-check'
       if (d && !activeFor(cfg, id) && byId.has(id) && hostSessionAlive(id, env)) {
-        await withWakeLock(quiet, id + '.ingress', () =>
-          withWakeLock(quiet, id, async () => {
+        await locked(id + '.ingress', 'reap-check', () =>
+          locked(id, 'reap', async () => {
             if (
               activeFor(cfg, id) ||
               !readSessionStates(cfg).some((x) => x.identity === id && x.wokeAt === byId.get(id)?.wokeAt)
@@ -541,7 +589,10 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
         )
       }
     } catch (e) {
-      appendLifecycleEvent(cfg.eventLogDir, { ev: 'assessment-skip', identity: id, error: (e as Error).name }, { env })
+      appendLifecycleEvent(cfg.eventLogDir, {
+        ev: 'assessment-skip', identity: id, stage,
+        ...(e === busy ? { reason: 'busy' } : { reason: 'error', error: safeError(e) }),
+      }, { env })
     }
   }
   return results

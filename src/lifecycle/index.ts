@@ -1324,6 +1324,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
       runtime,
       mode: mode.failReason ? 'fail' : mode.resume ? 'resume' : 'fresh',
       cause: reserved || continuing ? 'session-continuity' : mode.cause,
+      ...(args.assessmentResume ? { source: 'assessment' } : {}),
       ref: mode.resumeRef,
       reason: mode.failReason,
     })

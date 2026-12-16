@@ -18,11 +18,11 @@ import {
   type Sample,
   type Active,
 } from '../lifecycle/assessment.ts'
-import { loadLifecycleConfig, readTopics, wakeOrSpawn, hasIdleReaped } from '../lifecycle/index.ts'
+import { withWakeLock, loadLifecycleConfig, readTopics, wakeOrSpawn, hasIdleReaped } from '../lifecycle/index.ts'
 import { killPtyHost, hostSessionToken } from '../launch/ptyHost.ts'
 import { assessmentPass, beforeAssessmentIngress } from './assessment.ts'
 import { transcriptSlug } from '../launch/adapters/claude.ts'
-import { beginContinuity, processContinuities } from './continuity.ts'
+import { beginContinuity, makeContinuityGate, processContinuities } from './continuity.ts'
 import { readContinuity } from '../lifecycle/continuityStore.ts'
 
 async function bridges(dir: string, alter = (source: string, h: any) => h) {
@@ -280,7 +280,8 @@ const event=(type,message,delta=0)=>appendFileSync(file,JSON.stringify({type,mes
 const end=(delta)=>event('assistant',{role:'assistant',content:'done',model:'fixture',stop_reason:'end_turn',
   usage:{input_tokens:Number(process.env.MEASURE),output_tokens:1}},delta)
 if(!existsSync(file)){event('user',{content:'REAL'},-15000); end(-14000)}
-state('idle')
+state(existsSync(join(root,'pending'))?'busy':'idle')
+writeFileSync(join(root,'pid'),String(process.pid))
 appendFileSync(join(root,'argv'),JSON.stringify(process.argv)+'\n')
 process.stdin.setRawMode(true)
 process.stdout.write('❯ \r\n bypass permissions on \r\n')
@@ -371,6 +372,30 @@ for (const mode of ['keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matc
           return next
         })
         save(dir, 'work/' + identity, now - 15000)
+        if (mode === 'keep') {
+          const result = await makeContinuityGate(cfg, env)(identity, true, async () => {
+            await run()
+            return { ok: true, value: { ok: true, delivered_to: { personality, runtime: 'claude' }, woke: false, ts: new Date().toISOString() } }
+          })
+          expect(result.ok).toBe(true)
+          await withWakeLock(cfg, identity, run)
+          for (const code of ['ELOCKED', 'EIO', 'SECRET']) {
+            await assessmentPass(cfg, env, () => {
+              throw Object.assign(new Error('SECRET'), { name: 'SECRET', code, path: '/SECRET' })
+            })
+          }
+          expect(text()).not.toContain('iapeer assessment v1')
+          expect(read(dir, 'active/' + identity)).toBeUndefined()
+          const skips = readFileSync(join(cfg.eventLogDir, 'lifecycle.log'), 'utf8')
+            .split('\n').filter(line => line.includes('ev=assessment-skip'))
+          expect(skips).toHaveLength(5)
+          expect(skips.join('\n')).not.toContain('SECRET')
+          expect(skips[0]).toContain('stage=ingress-lock reason=busy')
+          expect(skips[1]).toContain('stage=wake-lock reason=busy')
+          expect(skips[2]).toContain('stage=live reason=error error=ELOCKED')
+          expect(skips[3]).toContain('stage=live reason=error error=EIO')
+          expect(skips[4]).toContain('stage=live reason=error error=unexpected')
+        }
         await run()
         if (cold) {
           expect(hasIdleReaped(cfg, identity)).toBe(true)
@@ -383,7 +408,35 @@ for (const mode of ['keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matc
             save(dir, key, { ...read<object>(dir, key), healthySinceMs: restart })
           }
           save(dir, 'natural/two', restart)
+          if (mode === 'night') {
+            // First exact resume has no native idle proof. Next tick restores
+            // sleep without a submission; only after cooldown can we retry.
+            const flag = join(home, 'pending')
+            writeFileSync(flag, '')
+            await run()
+            const preview = read<Active>(dir, 'active/' + identity)!
+            expect(preview.sleeping).toBe(true)
+            expect(preview.submitted).toBeUndefined()
+            expect(read(dir, decisionKey(preview))).toBeUndefined()
+            const pid = readFileSync(join(home, 'pid'), 'utf8')
+            const native = join(home, '.claude/sessions', pid + '.json')
+            rmSync(flag)
+            writeFileSync(native, JSON.stringify({ ...JSON.parse(readFileSync(native, 'utf8')), status: 'idle' }))
+            await run()
+            expect(hostSessionToken(identity, env)).toBeNull()
+            expect(read(dir, 'active/' + identity)).toBeUndefined()
+            await run()
+            expect(readFileSync(join(home, 'argv'), 'utf8').match(/--resume/g)).toHaveLength(1)
+            expect(text()).not.toContain('iapeer assessment v1')
+            expect(readFileSync(join(cfg.eventLogDir, 'lifecycle.log'), 'utf8'))
+              .toContain('assessment=' + preview.id + ' stage=resume-check reason=fence-pending')
+            save(dir, 'wake-attempt/' + identity, Date.now() - 300001)
+          }
           await run()
+          if (mode === 'night') {
+            const events = readFileSync(join(cfg.eventLogDir, 'lifecycle.log'), 'utf8')
+            expect(events.match(/ev=wake .*cause=attach source=assessment/g)).toHaveLength(2)
+          }
           expect(readFileSync(join(home, 'argv'), 'utf8')).toContain('"--resume","' + id + '"')
           if (mode === 'delayed' || mode === 'busy') {
             expect(probes).toBe(2)
