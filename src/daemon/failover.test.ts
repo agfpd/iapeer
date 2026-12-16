@@ -479,6 +479,34 @@ test('concurrent kicks from different endpoint queues serialize the personality,
   expect(seen).toEqual(['FIRST', 'SECOND'])
 })
 
+describe('Codex watching custody uses the native input turn', () => {
+  for (const terminal of ['empty','missing','refused']) test(terminal + ': no neighboring completion or replay', async () => {
+    env.CODEX_HOME = join(root, 'codex')
+    const sessions = join(env.CODEX_HOME, 'sessions')
+    mkdirSync(sessions, { recursive: true })
+    const event = (type: string, turn_id: string, fields = {}) => ({ type: 'event_msg', payload: { type, turn_id, ...fields } })
+    const rows = [
+      codexRows()[0], event('task_started','one'), event('user_message','one',{ message: rendered }),
+      event('item_completed','one',{ item: { type:'AgentMessage', phase:'final_answer', id:'m', content:[{ type:'Text', text:'' }] } }),
+      { type:'response_item', payload:{ type:'message', role:'assistant', status:'completed', phase:'final_answer', id:'m', content:[{ type:'output_text', text:'' }] } },
+      ...(terminal === 'missing' ? [] : [event('task_complete','one',{
+        last_agent_message:null, ...(terminal === 'refused' ? { error:{ codex_error_info:'unauthorized' } } : {}),
+      })]),
+    ]
+    const file = join(sessions, 'fixture.jsonl')
+    recordFailoverTask(cfg, task)
+    for (const suffix of [[], [event('task_started','two'), event('user_message','two',{ message:'other' }),
+      event('task_complete','two',{ last_agent_message:'done' })]]) {
+      writeFileSync(file, jsonl([...rows,...suffix]))
+      await processFailovers(cfg, env, {}, undefined, {
+        alive: () => true, token: () => task.sessionToken,
+        send: async () => { throw new Error('no replay') }, kill: () => { throw new Error('no kill') },
+      })
+      expect(listFailoverTasks(cfg,true)[0]?.state).toBe(terminal === 'empty' ? 'finished' : 'watching')
+    }
+  })
+})
+
 describe('orphaned watching custody is released (incident 12.11: 297 watching tasks, 57 s pass)', () => {
   const t0 = Date.now()
   const quiet = (alive: () => boolean, now: () => number, sends: unknown[] = []): FailoverSeam => ({

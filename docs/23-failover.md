@@ -45,6 +45,14 @@ intervening model output. Oversized files remain unverified, not implicitly safe
 a bounded tail can still attribute their latest input and authorize a state-review
 handoff, never replay of the original instruction.
 
+Codex turn completion is evidence about the native turn, not about delivery
+to another peer or fulfillment of the request. Match native user input within
+one turn only. Its abort or failed terminal ends the turn but cannot establish
+success. A clean task_complete may also have a null last_agent_message: for
+an empty answer require matching completed AgentMessage and assistant message
+records (final_answer, same message ID) in that turn. A later turn cannot
+supply the missing evidence. Ambiguity is not success or authority to retry.
+
 Several messages may fail between detector sweeps. Endpoint health uses the newest
 error, but custody recovers each task's **own** native refusal by its unique input
 marker. A batch with no model work is transferred in receipt order, once per task;

@@ -18,6 +18,7 @@ import type { OpencodeInputRef } from '../opencode/control.ts'
 import { opencodeInputProof } from '../opencode/inputProof.ts'
 import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'fs'
+import { codexCompletion, type CodexCompletion } from './codexCompletion.ts'
 import { join } from 'path'
 import { homedir } from 'os'
 import { randomUUID } from 'node:crypto'
@@ -1101,6 +1102,7 @@ export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
     }
     return false
   }
+  let codex: CodexCompletion | undefined
   for (const path of probe.file ? [probe.file] : compactCandidateFiles(probe.runtime, probe.cwd, env)) {
     let st
     try {
@@ -1109,7 +1111,14 @@ export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
       continue
     }
     if (st.mtimeMs < probe.ts - 5000) continue
-    const rawTail = probeTail(readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES)), probe.afterMs)
+    const bytes = readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES))
+    if (probe.runtime === 'codex') {
+      const found = codexCompletion(bytes, s => textCarriesAll(s, needles), probe.afterMs, beforeMs)
+      if (found && codex) return false // ambiguous native session
+      codex ??= found
+      continue
+    }
+    const rawTail = probeTail(bytes, probe.afterMs)
     // Limit provenance asks whether work had finished BEFORE the refusal, not whether the refusal
     // itself closed the runtime turn. Unknown timestamps cannot prove earlier completion.
     const tail = beforeMs === undefined ? rawTail : rawTail.split('\n').filter(line => {
@@ -1137,16 +1146,14 @@ export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
         continue
       }
       if (o.type === 'assistant' && ['end_turn', 'stop_sequence', 'max_tokens'].includes(o.message?.stop_reason ?? '') && (!successOnly || o.isApiErrorMessage !== true && !!o.message?.model && o.message.model !== '<synthetic>')) return true
-      if (o.type === 'event_msg' && o.payload?.type === 'task_complete' && (!successOnly || !o.payload.error && typeof o.payload.last_agent_message === 'string' && !!o.payload.last_agent_message)) return true
       // An operator INTERRUPT ends the turn too (claude: a `[Request interrupted by user…]` user line,
       // codex: `turn_aborted`). Not counting it, a turn the owner had stopped was later reported to its
       // sender as «INTERRUPTED by the session's death» once the session died for an unrelated reason
       // (live parity run 18.10). OpenCode's abort already closes the assistant message, so it was right.
-      if (!successOnly && o.type === 'event_msg' && o.payload?.type === 'turn_aborted') return true
       if (!successOnly && o.type === 'user' && isInterruptMarkerLine(o)) return true
     }
   }
-  return false
+  return !!codex && (successOnly ? codex.success : codex.terminal)
 }
 
 /**
