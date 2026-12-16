@@ -1974,7 +1974,11 @@ export function createComposerDeliveryQueue(opts: ComposerDeliveryQueueOptions):
     hasPending: identity => !!queues.get(identity)?.length || draining.has(identity),
     tryEnqueue: async args => {
       if (closed) return err('composer delivery queue is closing; message NOT queued')
-      if (!(await shouldQueue(args))) return null
+      // A cleared draft opens the drain, not a bypass lane. The previous
+      // head may already be out of queues while native acceptance is pending.
+      const behindCodex = () => args.target.runtime === 'codex' && draining.has(args.target.address)
+      if (!behindCodex() && !(await shouldQueue(args)) && !behindCodex()) return null
+      if (closed) return err('composer delivery queue is closing; message NOT queued')
       if (args.validateSelection && !args.validateSelection()) return err('Codex recovery evidence or route changed; message NOT delivered')
       const token = sessionToken(args.target)
       if (!token) {

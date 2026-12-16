@@ -51,6 +51,30 @@ function args(envelope = '<iap>hello</iap>'): ComposerQueueTryEnqueueArgs {
 }
 
 describe('createComposerDeliveryQueue', () => {
+  test('a cleared Codex composer cannot let a later arrival pass the committed head', async () => {
+    let release!: () => void
+    const paused = new Promise<void>(resolve => { release = resolve })
+    const sent: string[] = []
+    const q = createComposerDeliveryQueue({
+      shouldQueue: a => a.envelope === 'A', hasHumanInput: () => false,
+      sessionToken: () => 'host', sessionAlive: () => true,
+      deliver: async (_, envelope) => {
+        sent.push(envelope)
+        if (envelope === 'A') await paused
+        return ok(undefined)
+      },
+      notifyFailed: () => {},
+    })
+    await q.tryEnqueue(args('A'))
+    expect(sent).toEqual(['A'])
+    const b = await q.tryEnqueue(args('B'))
+    release()
+    expect(b?.ok).toBe(true)
+    await sleep(10)
+    expect(sent).toEqual(['A', 'B'])
+    expect(await q.tryEnqueue(args('C'))).toBeNull()
+  })
+
   test('a delayed core status does not start work on an endpoint that is no longer default', async () => {
     const root = mkdtempSync(join(tmpdir(), 'iap-core-composer-'))
     try {
