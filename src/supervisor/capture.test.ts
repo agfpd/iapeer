@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { captureHostState } from './capture.ts'
 import { killSession, startSupervisorDaemon } from './index.ts'
 import { attachedPath, inputProtocolPath } from './paths.ts'
-import { sendControlToHost } from './deliver.ts'
+import { deliverToHost, sendControlToHost } from './deliver.ts'
 
 test('Codex capture ignores unrelated repaint, preserves styled occupancy and never attaches', async () => {
   const runDir = mkdtempSync('/tmp/viewport-'), session = 'codex-viewport'
@@ -34,9 +34,18 @@ test('Codex capture ignores unrelated repaint, preserves styled occupancy and ne
     const occupied = await captureHostState(runDir, session)
     expect(occupied?.text).toContain('human draft')
     expect(occupied?.composerOccupied).toBe(true)
+    expect(empty?.inputSeq).toBe(0)
+    expect(occupied?.inputSeq).toBe(1)
+    const stale = await deliverToHost(runDir, session, 'stale', { inputSeq: empty!.inputSeq })
+    expect(stale.inputStarted).toBe(false)
+    expect((await sendControlToHost(runDir, session, [Buffer.from('\r')], { inputSeq: empty!.inputSeq })).ok).toBe(false)
+    // A current revision is not itself permission to overwrite a draft.
+    const draft = await deliverToHost(runDir, session, 'draft', { inputSeq: occupied!.inputSeq })
+    expect(draft.inputStarted).toBe(false)
+    expect((await captureHostState(runDir, session))?.inputSeq).toBe(1)
     // An older host advertises only its pid. Same terminal, legacy reader.
     writeFileSync(inputProtocolPath(runDir, session), String(host.pid))
-    expect(await captureHostState(runDir, session)).toEqual(occupied)
+    expect(await captureHostState(runDir, session)).toEqual({ text: occupied!.text, composerOccupied: true })
   } finally {
     killSession(runDir, session)
     await Bun.sleep(300)

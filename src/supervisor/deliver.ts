@@ -7,7 +7,7 @@
 // submits — the SAME two-step the cold/warm tmux delivery uses. Backpressure-safe: a multi-KB
 // envelope past the socket buffer is queued + flushed on drain, never truncated (the same failure
 // mode that staled heavy reattach — protocol.ts port-dep #2).
-import { BackpressureWriter, FRAME_DATA, FRAME_INPUT_ACK, FRAME_ERROR, frame, makeFramer } from './protocol.ts'
+import { BackpressureWriter, FRAME_DATA, FRAME_INPUT_ACK, FRAME_ERROR, frame, inputFrame, makeFramer, STALE_PASTE } from './protocol.ts'
 import { inputProtocolPath, sockPath } from './paths.ts'
 import { existsSync } from 'node:fs'
 
@@ -15,7 +15,7 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 
 export interface DeliverResult {
   ok: boolean
-  /** Proven refusal before any paste-frame write. Absence means uncertainty. */
+  /** Proven refusal before any PTY paste. Absence means uncertainty. */
   inputStarted?: false
   error?: string
   /** Durable custody, NOT native acceptance. Never retry the paste on this result. */
@@ -49,14 +49,14 @@ export async function deliverToHost(
   runDir: string,
   session: string,
   message: string,
-  opts: { submitDelayMs?: number; canSubmit?: () => boolean; valid?: () => boolean } = {},
+  opts: { submitDelayMs?: number; canSubmit?: () => boolean; valid?: () => boolean; inputSeq?: number } = {},
 ): Promise<DeliverResult> {
   const sock = sockPath(runDir, session)
   if (!existsSync(sock)) return { ok: false, inputStarted: false, error: `no supervisor socket for "${session}"` }
   let inputStarted = false
   let conn: Awaited<ReturnType<typeof Bun.connect>> | undefined
   let writer: BackpressureWriter | undefined
-  const ack = inputAcks(existsSync(inputProtocolPath(runDir, session)))
+  const ack = inputAcks(opts.inputSeq !== undefined || existsSync(inputProtocolPath(runDir, session)))
   try {
     conn = await Bun.connect({
       unix: sock,
@@ -79,9 +79,11 @@ export async function deliverToHost(
     const paste = `\x1b[200~${message}\x1b[201~` // bracketed paste — atomic, like paste-buffer -p
     if (opts.valid && !opts.valid()) return { ok:false, inputStarted:false, error:'dispatch gate closed before paste' }
     inputStarted = true
-    if (!writer.send(frame(FRAME_DATA, Buffer.from(paste, 'utf8')))) return { ok: false, error: 'socket dead during paste' }
+    if (!writer.send(inputFrame(Buffer.from(paste, 'utf8'), opts.inputSeq))) return { ok: false, error: 'socket dead during paste' }
     if (!(await drainFully(writer))) return { ok: false, error: 'paste not fully flushed (socket stalled)' }
     const pasteError = await ack.wait()
+    // Only an explicit refusal of the first frame proves no PTY input.
+    if (pasteError === STALE_PASTE) return { ok: false, inputStarted: false, error: pasteError }
     if (pasteError) return { ok: false, error: pasteError }
     await sleep(opts.submitDelayMs ?? 300)
     if (opts.canSubmit && !opts.canSubmit()) return { ok: false, error: 'input ownership changed after paste' }
@@ -121,13 +123,13 @@ export async function sendControlToHost(
   runDir: string,
   session: string,
   chunks: Buffer[],
-  opts: { stepDelayMs?: number; valid?: () => boolean } = {},
+  opts: { stepDelayMs?: number; valid?: () => boolean; inputSeq?: number } = {},
 ): Promise<DeliverResult> {
   const sock = sockPath(runDir, session)
   if (!existsSync(sock)) return { ok: false, error: `no supervisor socket for "${session}"` }
   let conn: Awaited<ReturnType<typeof Bun.connect>> | undefined
   let writer: BackpressureWriter | undefined
-  const ack = inputAcks(existsSync(inputProtocolPath(runDir, session)))
+  const ack = inputAcks(opts.inputSeq !== undefined || existsSync(inputProtocolPath(runDir, session)))
   try {
     conn = await Bun.connect({
       unix: sock,
@@ -137,7 +139,7 @@ export async function sendControlToHost(
     writer = new BackpressureWriter(b => c.write(b))
     for (const chunk of chunks) {
       if (opts.valid && !opts.valid()) return { ok: false, error: 'control gate closed' }
-      if (!writer.send(frame(FRAME_DATA, chunk))) return { ok: false, error: 'socket dead during control send' }
+      if (!writer.send(inputFrame(chunk, opts.inputSeq))) return { ok: false, error: 'socket dead during control send' }
       if (!(await drainFully(writer))) return { ok: false, error: 'control not fully flushed (socket stalled)' }
       const error = await ack.wait()
       if (error) return { ok: false, error }

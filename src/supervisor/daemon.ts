@@ -24,6 +24,8 @@ import {
   FRAME_RELOAD,
   FRAME_INPUT_ACK,
   FRAME_VIEWPORT,
+  FRAME_IF_INPUT,
+  STALE_PASTE,
   VIEWPORT_CAPABILITY,
   FRAME_ERROR,
   capabilityResponses,
@@ -285,6 +287,9 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   let writeSeq = 0
   let lastInputAt = 0
   let inputSeq = 0
+  // A delivery socket pastes and then submits on that same connection. Checking
+  // .attached only at submit misses a user who typed and detached during settle.
+  const pasteRevision = new WeakMap<object, number>()
   type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean; selfFresh?: boolean; sealing?: boolean; assessment?: boolean }
   let fence: Fence | undefined
   let fenceSeq = 0
@@ -737,7 +742,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
       }
       return
     }
-    if (fence && (type === FRAME_DATA || type === FRAME_RESIZE || type === FRAME_VIEWPORT)) {
+    if (fence && (type === FRAME_DATA || type === FRAME_IF_INPUT || type === FRAME_RESIZE || type === FRAME_VIEWPORT)) {
       s.write(frame(FRAME_ERROR, 'session is reloading; retry shortly'))
       s.end()
       return
@@ -766,14 +771,42 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
             await Bun.sleep(80)
             continue
           }
-          sendClient(s, frame(FRAME_VIEWPORT, JSON.stringify({ text, composerOccupied })))
+          sendClient(s, frame(FRAME_VIEWPORT, JSON.stringify({ text, composerOccupied, inputSeq })))
           return
         }
       }
       void sample().catch(() => s.end())
       return
     }
+    if (type === FRAME_IF_INPUT) {
+      if (payload.length < 9 || runtime !== 'codex') return s.end()
+      // Compare and write in one event-loop turn. A transient attach can
+      // disappear before the client checks .attached, but cannot rewind input.
+      if (payload.readDoubleBE() !== inputSeq || painted.size) {
+        s.write(frame(FRAME_ERROR, STALE_PASTE))
+        s.end()
+        return
+      }
+      payload = payload.subarray(8)
+      type = FRAME_DATA
+    }
     if (type === FRAME_DATA) {
+      if (runtime === 'codex' && !painted.has(s)) {
+        const revision = pasteRevision.get(s)
+        if (revision !== undefined && payload.length === 1 && payload[0] === 13 && revision !== inputSeq) {
+          s.write(frame(FRAME_ERROR, 'input changed after paste; not submitting'))
+          s.end()
+          return
+        }
+        if (payload.subarray(0, 6).toString() === '\x1b[200~') {
+          if (composerOccupancyFromModel(xterm, cols, rows, runtime)) {
+            s.write(frame(FRAME_ERROR, STALE_PASTE))
+            s.end()
+            return
+          }
+          pasteRevision.set(s, inputSeq + 1)
+        }
+      }
       lastInputAt = Date.now()
       inputSeq++
       child.terminal.write(payload) // keystrokes → child

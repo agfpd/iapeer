@@ -258,6 +258,8 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
     const parent = Number(token.trim().split(/\s/)[0])
     const children = spawnSync('pgrep', ['-P', String(parent)], { encoding: 'utf8' }).stdout?.trim().split(/\s+/).map(Number).filter(n => n > 0) ?? []
     let receipt = codexReceiptBaseline(home, spec.cwd, message)
+    let inputSeq: number | undefined
+    let retries = 0
     let pin: Pick<ReceiptSnapshot, 'rollout' | 'rolloutKey' | 'rolloutId'> | undefined
     record = { id, identity, token, home, cwd: spec.cwd, message, deliveryOrigin, snapshot: receipt.snapshot,
       nativeProcesses: children.map(pid => ({ pid, token: pidStartToken(pid) })),
@@ -282,12 +284,18 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
         if (record!.status !== 'prepared') return capture()
         const observed = await captureWithRollout(capture, children.length === 1 ? children[0] : undefined, home, spec.cwd)
         pin = observed.pin
+        inputSeq = observed.state?.inputSeq
         return observed.state
       },
-      send: () => deliverToHost(runDir, identity, message, { canSubmit: safeInput, valid: () =>
+      send: () => deliverToHost(runDir, identity, message, { inputSeq, canSubmit: safeInput, valid: () =>
         (!deliveryOrigin?.untilMs || Date.now() < deliveryOrigin.untilMs) &&
         (deliveryOrigin?.origin !== 'notifier.monitor' || !!valid) && (!valid || valid()) && safeInput() }),
-      resubmit: () => sendControlToHost(runDir, identity, [Buffer.from('\r')], { valid: () => sameHost() && !attached() }),
+      resubmit: () => sendControlToHost(runDir, identity, [Buffer.from('\r')], {
+        // Paste + CR each advanced the original revision once. Never rebase
+        // an Enter retry on a later observation of someone else's input.
+        inputSeq: inputSeq === undefined ? undefined : inputSeq + 2 + retries++,
+        valid: () => sameHost() && !attached(),
+      }),
       sameHost, attached,
     })
     record.status = result.acceptance === 'pending' ? 'pending' : result.ok ? 'delivered' : 'rejected'

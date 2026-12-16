@@ -9,7 +9,7 @@ export async function captureHostViewport(runDir: string, session: string): Prom
 }
 
 /** One consistent emulator snapshot, including styled composer occupancy (dim ghost text is empty). */
-export async function captureHostState(runDir: string, session: string): Promise<{ text: string; composerOccupied: boolean } | null> {
+export async function captureHostState(runDir: string, session: string): Promise<{ text: string; composerOccupied: boolean; inputSeq?: number } | null> {
   let direct = false
   if (session.startsWith('codex-') && !existsSync(attachedPath(runDir, session))) {
     try { direct = readFileSync(inputProtocolPath(runDir, session), 'utf8').split('\n').includes(VIEWPORT_CAPABILITY) }
@@ -52,7 +52,8 @@ export async function captureHostState(runDir: string, session: string): Promise
   if (direct) {
     try {
       const state = JSON.parse(bytes.toString('utf8'))
-      return typeof state?.text === 'string' && typeof state.composerOccupied === 'boolean' ? state : null
+      return typeof state?.text === 'string' && typeof state.composerOccupied === 'boolean'
+        && Number.isSafeInteger(state.inputSeq) && state.inputSeq >= 0 ? state : null
     } catch { return null }
   }
   const { Terminal } = await import('@xterm/headless')

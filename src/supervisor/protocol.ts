@@ -15,6 +15,15 @@ export const FRAME_INPUT_ACK = 3
 export const FRAME_ERROR = 4
 // One read-only request → one JSON viewport, never a live output subscription.
 export const FRAME_VIEWPORT = 5
+// Only negotiated via a viewport response carrying inputSeq.
+export const FRAME_IF_INPUT = 6
+export const STALE_PASTE = 'input changed before paste; refused by supervisor'
+export function inputFrame(bytes: Buffer, expected?: number): Buffer {
+  if (expected === undefined) return frame(FRAME_DATA, bytes)
+  const prefix = Buffer.alloc(8)
+  prefix.writeDoubleBE(expected)
+  return frame(FRAME_IF_INPUT, Buffer.concat([prefix, bytes]))
+}
 export const VIEWPORT_CAPABILITY = 'viewport-v1'
 
 export function frame(type: number, payload: Buffer | string): Buffer {
