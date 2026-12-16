@@ -1,4 +1,5 @@
 import { projectNotifier } from './notifierProjection.ts'
+import { sweepInline } from './notifierInline.ts'
 import { assessmentPass } from './assessment.ts'
 // Production daemon main — THE composition point. The library `startDaemon`
 // (daemon/index.ts) is transport-only (route / deliver / liveness) and takes the
@@ -856,7 +857,9 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
   // handle we return, or a closed daemon would leave a live timer sweeping the disk (and
   // every test that starts a daemon would hang on exit).
   const projectionTimer=setInterval(refreshNotices,5000)
-  return { ...handle, close: async () => { clearInterval(projectionTimer); stopCapabilityReloads(); stopBootModalWatch(); stopMuteWatch(); stopGoalWatch(); stopVoiceSweep(); stopTurnWatch(); stopProfileSync(); await handle.close() } }
+  void sweepInline(env)
+  const inlineTimer = setInterval(() => void sweepInline(env), 3600000)
+  return { ...handle, close: async () => { clearInterval(inlineTimer); clearInterval(projectionTimer); stopCapabilityReloads(); stopBootModalWatch(); stopMuteWatch(); stopGoalWatch(); stopVoiceSweep(); stopTurnWatch(); stopProfileSync(); await handle.close() } }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -45,6 +45,7 @@ import { IAPEER_VERSION } from '../core/version.ts'
 import { pluginStateDir, writeFileAtomic, type StorageOptions } from '../storage/index.ts'
 import { readPeersIndex, type PeersIndex } from '../registry/index.ts'
 import { resolveCallerIdentity, type CallerIdentity, type ResolvedCaller } from '../identity/index.ts'
+import { inlineCall } from './notifierInline.ts'
 import { routeSend, type ComposerQueueRouteDeps, type EphemeralRouteDeps, type RouteDeps, type SendToPeerInput, type WakeFn } from '../transport/index.ts'
 import { appendDeliveryEvent } from './deliverylog.ts'
 
@@ -205,6 +206,7 @@ function errResult(text: string): ToolResult {
 /** Injected seams for callTool — all OPTIONAL, all wired by the composition point
  *  (daemon/main.ts); library/test callers omit them and stay hermetic. */
 export interface CallToolDeps {
+  mcpInline?: boolean
   continuityGate?: RouteDeps['continuityGate']
   selectAgentRuntime?: RouteDeps['selectAgentRuntime']
   /** Б7 — injected env for the request-path registry read + routeSend (daemon:286 isolation). Default
@@ -254,7 +256,9 @@ export async function callTool(
       attachments: Array.isArray(args.attachments) ? (args.attachments as string[]) : undefined,
     }
     const t0 = Date.now()
+    const inline = deps.mcpInline && caller.intelligence === 'artificial' ? inlineCall(deps.env ?? process.env) : undefined
     const sent = await routeSend(caller, input, {
+      prepareNotifier: inline?.prepare,
       continuityGate: deps.continuityGate,
       env: deps.env,
       wake: deps.wake,
@@ -304,6 +308,11 @@ export async function callTool(
         /* a post-delivery hook must never fail the delivery */
       }
     }
+    const notifier = await inline?.finish()
+    if (notifier) {
+      if (!sent.ok) return errResult(JSON.stringify({ ok: false, transportError: sent.error.message, notifier }))
+      return jsonResult({ ...sent.value, notifier })
+    }
     return sent.ok ? jsonResult(sent.value) : errResult(sent.error.message)
   }
   return errResult(`unknown tool: ${name}`)
@@ -342,7 +351,7 @@ export function createMcpServer(deps: CallToolDeps = {}): Server {
       process.stderr.write(`[iapeer-daemon] tools/call tool=${req.params.name} caller=${caller.address}\n`)
     }
     const args = (req.params.arguments ?? {}) as Record<string, unknown>
-    return (await callTool(caller, req.params.name, args, deps)) as CallToolResult
+    return (await callTool(caller, req.params.name, args, { ...deps, mcpInline: true })) as CallToolResult
   })
 
   return server

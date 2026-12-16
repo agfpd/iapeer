@@ -23,6 +23,27 @@ iapeer send assistant --message "..." --topic "release" --from claude-reviewer
 
 The `--from` flag sets the sender (`<runtime>-<name>`); by default it's the identity of the current folder's peer. `--attachment` is repeatable. `--message-file`, with the body from a file or stdin, is handy for long, multi-line messages.
 
+## Notifier control receipts (inline-v1)
+
+Only an artificial MCP caller sending directly to a live notifier timer or watcher
+without attachments (except topic delivery-acceptance) can receive a nested
+`notifier` result. Transport `ok` does **not** mean registration succeeded.
+Read the full `reply`, `outcome` and `reloaded` (a write may succeed without
+live reload). Unknown or missing outcome: inspect before retrying. Never
+automatically replay a mutation. CLI, fleet, queue and event paths are unchanged.
+
+After normal routing, core adds an opening-tag `inline` UUIDv4 to the wire copy
+only. Under state/notifier/<role>/inline-v1/<id>/ the recipient checks offer.json
+against the envelope (id, role, fromPersonality, fromRuntime, message, optional
+wire topic), renames to claimed.json once before handling, and atomically publishes
+result.json (same identity fields, outcome, reply, reloaded) instead of sending
+another IAP input. No fallback after claim. Old readers ignore the attribute and
+reply normally; old senders supply no attribute. A timeout does not cancel work.
+The original tool result belongs to the caller's transcript; the private directory
+retains the request and any late reply for seven days (periodic cleanup).
+Same local trust boundary as the router; this does not authenticate against
+other processes running as the same OS user.
+
 ## Attachment ownership
 
 An attachment argument is a **source path**, not the delivered path. `routeSend` opens every source as a regular file and copies its bytes into the target peer's foundation-owned inbox before it builds the envelope:

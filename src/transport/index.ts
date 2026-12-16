@@ -455,6 +455,9 @@ async function deliverViaHost(
   const send = seam.deliverHosted ?? ((identity: string, msg: string) => deliverHosted(identity, msg, env, seam.deliveryOrigin, seam.notifierGuard))
   const sent = await send(target.address, envelope)
   if (!sent.ok) {
+    if (target.runtime === 'notifier' && envelope.startsWith('<iap inline="') && sent.inputStarted !== false) {
+      return err(`notifier transport failed after possible paste: ${sent.error ?? 'unknown error'}; do not replay`)
+    }
     return err(
       `hosted peer "${target.personality}" (${target.runtime}) deliver failed: ${sent.error ?? 'unknown error'}; ` +
         (adapter.deliveryConfirm === 'host-receipt' ? `delivery not confirmed` : `message NOT delivered`),
@@ -1615,6 +1618,8 @@ export interface ComposerQueueRouteDeps {
 type AgentRuntimeSelection = { runtime?: string; eligible: boolean; guard?: () => boolean }
 
 export interface RouteDeps {
+  /** MCP-only optional receipt. Never applied to queued or stored envelopes. */
+  prepareNotifier?: (role: string, wire: string) => string
   /** Cross-process custody gate for a normal agent endpoint. */
   continuityGate?: (identity: string, work: boolean, route: () => Promise<Result<RouteResult>>, external?: boolean, topic?: string) => Promise<Result<RouteResult>>
   /** Internal, already authenticated at the CLI ingress or retained in custody. */
@@ -2275,7 +2280,7 @@ async function routeSendInner(
       let unconfirmed = false
       const delivered = await deliverWarm(
         target.value,
-        envelope,
+        target.value.runtime === 'notifier' ? deps.prepareNotifier?.(personality, envelope) ?? envelope : envelope,
         peer.cwd,
         { notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin, ...(deps.noteInflight ? { allowUnconfirmed: true, onUnconfirmed: () => (unconfirmed = true) } : {}) },
         env,
@@ -2317,7 +2322,10 @@ async function routeSendInner(
         if (revived.value.address === caller.address) return err('cannot send to self')
         const reviveGuard = telegramSenderGuard(caller, revived.value.runtime, personality)
         if (!reviveGuard.ok) return reviveGuard
-        const delivered = await deliverWarm(revived.value, envelope, peer.cwd, { notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin }, env)
+        const wire = revived.value.runtime === 'notifier' ? deps.prepareNotifier?.(personality, envelope) ?? envelope : envelope
+        const delivered = await deliverWarm(revived.value, wire, peer.cwd, { notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin }, env)
+        // A paste may already have executed even when the submit ACK was lost.
+        if (!delivered.ok && wire !== envelope) return delivered
         if (delivered.ok) {
           noteTopic(deps, revived.value.address, topic)
           noteInflight(deps, revived.value, peer.cwd, { ...inflightInfo, nativeDeliveryId: delivered.value?.deliveryId, opencodeInput: delivered.value?.opencodeInput,
