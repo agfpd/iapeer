@@ -20,7 +20,7 @@ function fixture() {
   writeFileSync(join(root, 'alerts.json'), JSON.stringify({ peer: 'operator' }))
   const message = '<iap from="sender" runtime="notifier" ts="12:00:00" topic="task">\n<msg>do once</msg>\n</iap>'
   const r: AcceptanceRecord = { id: randomUUID(), identity: 'codex-receiver', token: '1 token', home, cwd, message,
-    snapshot: codexReceiptBaseline(home, cwd, message).snapshot, status: 'pending', createdAt: 0, updatedAt: 0,
+    snapshot: codexReceiptBaseline(home, cwd, message, undefined, p).snapshot, status: 'pending', createdAt: 0, updatedAt: 0,
     writerPid: 2, writerToken: 'writer', nativeProcesses: [{ pid: 3, token: 'native' }], embeddedNative: true, managed: true }
   writeAcceptance(runDir, r)
   const sent: any[] = []
@@ -329,6 +329,9 @@ test('writer dies after advancing prepared to sending: unknown, not a pre-paste 
     expect(x.read().status).toBe('sending')
     expect(x.sent).toHaveLength(0)
     await processAcceptance({ ...x.opts, now: 2000, processAlive: () => false })
+    expect(x.read().status).toBe('pending')
+    expect(x.sent).toHaveLength(0)
+    await processAcceptance({ ...x.opts, now: 7000, processAlive: () => false })
     expect(x.read().status).toBe('unresolved')
     expect(x.sent.map(r => JSON.parse(r.message).outcome)).toEqual(['unresolved', 'unresolved'])
   } finally { rmSync(x.root, { recursive: true, force: true }) }
@@ -350,3 +353,43 @@ test('a quote and another delivery of the same envelope do not mask real pre-pas
     expect(x.sent.map(r => r.personality)).toEqual(['sender', 'operator'])
   } finally { rmSync(x.root, { recursive: true, force: true }) }
 })
+
+function nativeRow(text: string) {
+  return JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user',
+    content: [{ type: 'input_text', text }] } }) + '\n'
+}
+
+test('CLI exit at +2787ms: await delayed Codex input, not an immediate operator alarm', async () => {
+  const x = fixture()
+  try {
+    writeAcceptance(x.opts.runDir, { ...x.r, embeddedNative: false, status: 'sending', managed: undefined })
+    await processAcceptance({ ...x.opts, now: 2787, processAlive: () => false })
+    expect(x.read()).toMatchObject({ status: 'pending', managed: true })
+    expect(x.sent).toHaveLength(0)
+    appendFileSync(x.p, nativeRow(x.r.message))
+    for (const now of [62869, 130000]) await processAcceptance({ ...x.opts, now, processAlive: () => false })
+    expect(x.read().status).toBe('delivered')
+    expect(x.sent.map(s => [s.personality, JSON.parse(s.message).outcome])).toEqual([['sender', 'delivered']])
+  } finally { rmSync(x.root, { recursive: true, force: true }) }
+})
+
+for (const other of [false, true]) {
+  test(other ? 'exact copy in same-cwd sibling is not a receipt' : 'native user quote is not a receipt', async () => {
+    const x = fixture()
+    try {
+      const sibling = join(x.r.home, 'sessions/rollout-other.jsonl')
+      writeFileSync(sibling, JSON.stringify({ type: 'session_meta', payload: { cwd: x.r.cwd, id: 'other' } }) + '\n')
+      x.r.message += '\n[iapeer deliveryId=' + x.r.id + ']'
+      x.r.snapshot = codexReceiptBaseline(x.r.home, x.r.cwd, x.r.message, undefined, x.p).snapshot
+      writeAcceptance(x.opts.runDir, x.r)
+      appendFileSync(other ? sibling : x.p, nativeRow(other ? x.r.message : 'quote: ' + x.r.message))
+      for (const now of [119999, 120000, 180000]) await processAcceptance({ ...x.opts, now, processAlive: () => true })
+      expect(x.read().status).toBe('unresolved')
+      expect(x.sent.map(s => s.personality)).toEqual(['sender', 'operator'])
+      appendFileSync(x.p, nativeRow(x.r.message))
+      await processAcceptance({ ...x.opts, now: 240000, processAlive: () => true })
+      expect(x.read().status).toBe('delivered')
+      expect(x.sent.map(s => s.personality)).toEqual(['sender', 'operator', 'sender'])
+    } finally { rmSync(x.root, { recursive: true, force: true }) }
+  })
+}

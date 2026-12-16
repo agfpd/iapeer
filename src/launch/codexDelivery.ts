@@ -4,7 +4,8 @@
 import { isDeliveryUuid, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { codexSessionCwd } from './adapters/transcriptTail.ts'
+import { codexNativeSession } from '../supervisor/nativeIdle.ts'
+import { codexSessionCwd, readFirstLine } from './adapters/transcriptTail.ts'
 import { deliverToHost, sendControlToHost, type DeliverResult } from '../supervisor/deliver.ts'
 import { pidPath, servePath } from '../supervisor/paths.ts'
 import { captureHostState } from '../supervisor/capture.ts'
@@ -36,14 +37,15 @@ function rows(text: string): any[] {
 
 /** Only native USER records count, never an assistant/tool quoting a message. */
 export function codexUserRecordCarries(r: any, message: string): boolean {
-  if (r.type !== 'response_item' || r.payload?.type !== 'message' || r.payload.role !== 'user') return false
-  return Array.isArray(r.payload.content) && r.payload.content.some((c: any) => c.type === 'input_text' && typeof c.text === 'string' && normalize(c.text).includes(normalize(message)))
+  if (r?.type !== 'response_item' || r.payload?.type !== 'message' || r.payload.role !== 'user') return false
+  return Array.isArray(r.payload.content) && r.payload.content.some((c: any) => c?.type === 'input_text' && typeof c.text === 'string' && normalize(c.text) === normalize(message))
 }
 
 /** Snapshot offsets BEFORE paste. A later session file is included from zero (fresh rollouts are lazy). */
-export function codexReceiptBaseline(home: string, cwd: string, message: string, saved?: ReceiptSnapshot) {
+export function codexReceiptBaseline(home: string, cwd: string, message: string, saved?: ReceiptSnapshot, rollout = saved?.rollout) {
   const root = join(home, 'sessions'), target = canonical(cwd)
   const candidates = (): string[] => {
+    if (rollout) return canonical(codexSessionCwd(rollout) ?? '') === target ? [rollout] : []
     const out: string[] = []
     const visit = (dir: string) => {
       let entries
@@ -58,13 +60,28 @@ export function codexReceiptBaseline(home: string, cwd: string, message: string,
   }
   const offsets = new Map(saved?.offsets ?? candidates().map(p => [p, size(p)] as [string, number]))
   const history = join(home, 'history.jsonl'), historyOffset = saved?.historyOffset ?? size(history)
+  // Cold rollouts can be created after paste. Never infer ownership from
+  // cwd/mtime; use the post-baseline full submission to identify the thread.
+  function submittedFile() {
+    const ids = new Set(rows(tail(history, historyOffset))
+      .filter(r => typeof r?.text === 'string' && normalize(r.text) === normalize(message))
+      .map(r => r.session_id))
+    const [id] = ids
+    if (ids.size !== 1 || typeof id !== 'string' || !id) return
+    const files = candidates().filter(p => {
+      if (!p.endsWith(`-${id}.jsonl`)) return false
+      try { return JSON.parse(readFirstLine(p) ?? '{}')?.payload?.id === id } catch { return false }
+    })
+    return files.length === 1 ? files[0] : undefined
+  }
   return {
-    snapshot: { offsets: [...offsets.entries()], historyOffset },
-    landed: () => candidates().some(p => rows(tail(p, offsets.get(p) ?? 0)).some(r => codexUserRecordCarries(r, message))),
-    // History alone is NOT a receipt: native submit may later fail. It is only the full-payload half
-    // of queue confirmation, paired with the native pending-input UI and a cleared composer.
-    submitted: () => rows(tail(history, historyOffset)).some(r => typeof r.text === 'string' && normalize(r.text) === normalize(message)
-      && typeof r.session_id === 'string' && candidates().some(p => p.endsWith(`-${r.session_id}.jsonl`))),
+    snapshot: { rollout, offsets: [...offsets.entries()], historyOffset },
+    landed: () => {
+      const p = rollout ? candidates()[0] : submittedFile()
+      return !!p && rows(tail(p, offsets.get(p) ?? 0)).some(r => codexUserRecordCarries(r, message))
+    },
+    // History alone is not a receipt; the live queue path also requires native UI evidence.
+    submitted: () => !!submittedFile(),
   }
 }
 
@@ -193,9 +210,10 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
     // Preserve the routed envelope verbatim (inflight/provenance readers still find it), while
     // preventing a recurring compact time-only envelope from confirming another day's input.
     message += `\n[iapeer deliveryId=${id}]`
-    const receipt = codexReceiptBaseline(home, spec.cwd, message)
     const parent = Number(token.trim().split(/\s/)[0])
     const children = spawnSync('pgrep', ['-P', String(parent)], { encoding: 'utf8' }).stdout?.trim().split(/\s+/).map(Number).filter(n => n > 0) ?? []
+    const rollout = children.length === 1 ? codexNativeSession(children[0]!, spec.cwd, { CODEX_HOME: home })?.file : undefined
+    const receipt = codexReceiptBaseline(home, spec.cwd, message, undefined, rollout)
     record = { id, identity, token, home, cwd: spec.cwd, message, deliveryOrigin, snapshot: receipt.snapshot,
       nativeProcesses: children.map(pid => ({ pid, token: pidStartToken(pid) })),
       embeddedNative: Array.isArray(spec.argv) && spec.argv.includes('--no-daemon'),

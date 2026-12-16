@@ -138,7 +138,7 @@ test('real CLI and HTTP-MCP share admission; only the recovered inbound wakes an
   const script = join(root, 'codex-fixture.ts'), queries = join(root, 'queries'), allow = join(root, 'allow')
   const transcript = join(env.CODEX_HOME!, 'sessions', 'new.jsonl')
   writeFileSync(script, `#!${process.execPath}
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, openSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const log = ${JSON.stringify(queries)}
 if (process.argv[2] === 'app-server') {
@@ -158,7 +158,8 @@ if (process.argv[2] === 'app-server') {
     console.log(JSON.stringify({ id, result }))
   }
 } else {
-  const path = ${JSON.stringify(transcript)}
+  // Keep the rollout open like Codex so the host can bind receipts to this child.
+  const path = openSync(${JSON.stringify(transcript)}, 'a')
   const emit = (row: unknown) => appendFileSync(path, JSON.stringify(row) + '\\n')
   emit({ type: 'session_meta', payload: { cwd: process.cwd(), id: 'new-native' } })
   process.stdin.setRawMode(true)

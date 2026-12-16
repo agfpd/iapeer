@@ -83,7 +83,7 @@ test('Linus cadence: unresolved → native user after tick → delivered before 
   const call=(op:Parameters<typeof notifierCustody>[1])=>notifierCustody(r,op,async()=>{
     submits++
     writeAcceptance(runDir,{id,identity:'codex-target',token:'1',home:r.home,cwd:r.root,message,deliveryOrigin:r.meta,
-      snapshot:codexReceiptBaseline(r.home,r.root,message).snapshot,status:'unresolved',managed:true,
+      snapshot:codexReceiptBaseline(r.home,r.root,message,undefined,r.file).snapshot,status:'unresolved',managed:true,
       createdAt:r.at-130000,updatedAt:r.at,writerPid:2,writerToken:null})
     throw Error('lost ACK')
   })
@@ -105,7 +105,7 @@ test('a started diagnostic has no post-reset model nudge; a quoted deliveryId is
   const id=r.meta.deliveryId, message='diagnostic\n[iapeer deliveryId='+id+']'
   const park={identity:'codex-target',runtime:'codex',personality:'target',eventAtMs:r.at,resetsAtMs:r.at+5000,file:r.file}
   writeAcceptance(r.cfg.supervisorRunDir!,{id,identity:park.identity,token:'1',home:r.home,cwd:r.root,message,
-    deliveryOrigin:{...r.meta,origin:'notifier.monitor'},snapshot:codexReceiptBaseline(r.home,r.root,message).snapshot,
+    deliveryOrigin:{...r.meta,origin:'notifier.monitor'},snapshot:codexReceiptBaseline(r.home,r.root,message,undefined,r.file).snapshot,
     status:'delivered',createdAt:r.at-1000,updatedAt:r.at,writerPid:2,writerToken:null})
   const append=(text:string)=>writeFileSync(r.file,JSON.stringify({type:'response_item',timestamp:new Date(r.at).toISOString(),
     payload:{type:'message',role:'user',content:[{type:'input_text',text}]}})+'\n',{flag:'a'})

@@ -120,6 +120,9 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
         else r.deadSince = undefined
         // Native TurnStart/SteeredUserInput allow background persistence. Process death
         // can destroy evidence of work already started; empty files NEVER prove refusal.
+        // A CLI writer can exit seconds before native persistence. Its death
+        // transfers custody, not evidence of receiver death.
+        if (runtime === 'codex' && r.status === 'sending') r.status = 'pending'
         if (now - r.createdAt >= ACCEPTANCE_ALERT_AFTER_MS || r.status === 'sending'
           || (allNativeDead && now - (r.deadSince ?? now) >= DEAD_DRAIN_MS)) {
           // Unproven is not lost — unless non-delivery is POSITIVELY proven (Claude only): then the

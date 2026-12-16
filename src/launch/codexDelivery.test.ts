@@ -95,7 +95,22 @@ describe('Codex acceptance, not socket ACK', () => {
     for (const role of ['assistant', 'tool', 'developer']) expect(codexUserRecordCarries({ type: 'response_item', payload: { type: 'message', role, content: [{ type: 'input_text', text: message }] } }, message)).toBe(false)
     expect(codexQueueCarries({ ...queued, text: queued.text.replace('• Messages to be submitted after next tool call', 'Transcript quote:') }, message)).toBe(false)
   })
-  test('baseline excludes previous copies; includes fresh rollout; CODEX_HOME is explicitly injected', () => {
+  test('lazy rollout after restart: match post-baseline full history and native thread, not history alone', () => {
+    const home = mkdtempSync(join(tmpdir(), 'iapeer-lazy-receipt-'))
+    try {
+      const sessions = join(home, 'sessions'), p = join(sessions, 'rollout-fresh.jsonl')
+      mkdirSync(sessions)
+      const saved = codexReceiptBaseline(home, home, message).snapshot
+      const landed = () => codexReceiptBaseline(home, home, message, saved).landed()
+      writeFileSync(join(home, 'history.jsonl'), JSON.stringify({ session_id: 'fresh', text: message }) + '\n')
+      writeFileSync(p, JSON.stringify({ type: 'session_meta', payload: { cwd: home, id: 'fresh' } }) + '\n')
+      expect(landed()).toBe(false)
+      appendFileSync(p, JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user',
+        content: [{ type: 'input_text', text: message }] } }) + '\n')
+      expect(landed()).toBe(true)
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+  test('unbound baseline excludes previous copies and same-cwd siblings; history identifies the submitted session', () => {
     const root = mkdtempSync(join(tmpdir(), 'iapeer-codex-receipt-'))
     try {
       const sessions = join(root, 'sessions/2026/10/30'), cwd = join(root, 'peer')
@@ -108,8 +123,13 @@ describe('Codex acceptance, not socket ACK', () => {
       const b = codexReceiptBaseline(root, cwd, message)
       expect(b.landed()).toBe(false); expect(b.submitted()).toBe(false)
       appendFileSync(history, h); expect(b.submitted()).toBe(true); expect(b.landed()).toBe(false)
-      writeFileSync(join(sessions, 'rollout-new.jsonl'), meta + user)
+      writeFileSync(join(sessions, 'rollout-new.jsonl'), meta.replace('"id":"id"', '"id":"new"') + user)
+      expect(b.landed()).toBe(false) // different rollout, same cwd
+      appendFileSync(p, user)
       expect(b.landed()).toBe(true)
+      appendFileSync(history, JSON.stringify({ session_id: 'new', text: message }) + '\n')
+      expect(b.landed()).toBe(false) // ambiguous across sessions
+      expect(b.submitted()).toBe(false)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 })
