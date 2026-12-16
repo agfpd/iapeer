@@ -1,7 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { deliveryCompleted } from './index.ts'
+import { busyTurn, waitTurnFinished } from '../cli/index.ts'
+import { loadLifecycleConfig } from '../lifecycle/index.ts'
+import { recordInflight } from '../lifecycle/inflight.ts'
 
 const sec = 1800000000
 const instant = sec * 1000 + 146
@@ -37,6 +40,36 @@ test('paired empty native final succeeds; numeric completed_at does not backdate
   expect(probe(clean, instant)).toEqual([false,false])
   expect(probe(clean, instant+1)).toEqual([true,true])
   expect(probe([...start,done({ last_agent_message:'x' })], instant+1)).toEqual([true,true])
+})
+
+test('stop guard releases all inputs steered into one Codex turn, including across tool calls', async () => {
+  const cwd = mkdtempSync('/tmp/stop-multi-')
+  roots.push(cwd)
+  const env = { HOME:cwd, IAPEER_ROOT:cwd, CODEX_HOME:join(cwd,'codex'), IAPEER_TEST_SANDBOX:'1' }
+  const cfg = loadLifecycleConfig(env)
+  const sessions = join(env.CODEX_HOME,'sessions')
+  for (const dir of [sessions,cfg.stateDir,cfg.supervisorRunDir!]) mkdirSync(dir,{ recursive:true })
+  const identity = 'codex-fixture'
+  writeFileSync(join(cfg.supervisorRunDir!,identity+'.pid'),String(process.pid))
+  const file = join(sessions,'fixture.jsonl')
+  const rows = [row('session_meta',{ cwd }),event('task_started')]
+  const submit = () => writeFileSync(file, rows.map(r=>JSON.stringify(r)).join('\n')+'\n')
+  const ts = Date.now() - 100 // equal timestamps: finishedUpTo cannot conceal a miss
+  for (const rendered of ['task one','task two','task three']) {
+    recordInflight(cfg.stateDir,{ identity, id:rendered, ts, cwd, runtime:'codex', personality:'fixture',
+      sessionToken:'host:'+process.pid, caller:{ personality:'sender',runtime:'claude' },
+      message:rendered, rendered, sentAt:new Date(ts).toISOString() })
+    rows.push(input(rendered),event('item_completed',{item:{ type:'UserMessage', content:[{ type:'text',text:rendered }] }}),
+      row('response_item',{type:'function_call',call_id:rendered}), row('response_item',{type:'function_call_output',call_id:rendered}))
+  }
+  rows.push(item,answer())
+  submit()
+  expect(busyTurn(identity,env)).toHaveLength(3)
+  expect(await waitTurnFinished(identity,0,env)).toBe(false)
+  rows.push(done())
+  submit()
+  expect(busyTurn(identity,env)).toHaveLength(0)
+  expect(await waitTurnFinished(identity,0,env)).toBe(true)
 })
 
 test('no terminal borrowing or quoted-input matches; same-turn steering is not a new turn', () => {
