@@ -5,7 +5,7 @@ import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readF
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
-export interface ReceiptSnapshot { rollout?: string; offsets: [string, number][]; historyOffset: number }
+export interface ReceiptSnapshot { rollout?: string; rolloutKey?: string; rolloutId?: string; offsets: [string, number][]; historyOffset: number }
 export type AcceptanceStatus = 'prepared' | 'sending' | 'pending' | 'delivered' | 'failed' | 'unresolved' | 'rejected' | 'dismissed'
 export interface AcceptanceResolution {
   outcome: 'delivered' | 'failed' | 'dismissed'

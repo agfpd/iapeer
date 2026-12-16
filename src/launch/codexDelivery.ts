@@ -2,9 +2,8 @@
 // Native evidence: rust-v0.164.0 chatwidget/input_submission.rs (history), input_queue.rs (preview),
 // and external_writer_view_shows_notice_instead_of_composer.snap (read-only ownership conflict).
 import { isDeliveryUuid, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { codexNativeSession } from '../supervisor/nativeIdle.ts'
 import { codexSessionCwd, readFirstLine } from './adapters/transcriptTail.ts'
 import { deliverToHost, sendControlToHost, type DeliverResult } from '../supervisor/deliver.ts'
 import { pidPath, servePath } from '../supervisor/paths.ts'
@@ -12,7 +11,7 @@ import { captureHostState } from '../supervisor/capture.ts'
 import { randomUUID } from 'node:crypto'
 import { pidStartToken } from '../supervisor/paths.ts'
 import { acceptancePath, writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot } from './acceptanceStore.ts'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { codexInputObstacle } from './codexReadiness.ts'
 
 export interface CodexInputState { text: string; composerOccupied: boolean }
@@ -20,13 +19,16 @@ const normalize = (s: string) => s.replace(/\r/g, '').trim()
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim()
 const canonical = (p: string) => { try { return realpathSync(p) } catch { return p } }
 const size = (p: string) => { try { return statSync(p).size } catch { return 0 } }
-function tail(p: string, offset: number): string {
+function fileKey(s: { dev: number; ino: number }) { return `${s.dev}:${s.ino}` }
+function tail(p: string, offset: number, key?: string): string {
   let fd: number | undefined
   try {
     const n = size(p) - offset
     // No unbounded reads on the router event loop; missing/rotated/over-budget evidence fails closed.
     if (n <= 0 || n > 2 * 1024 * 1024) return ''
-    fd = openSync(p, 'r'); const b = Buffer.alloc(n)
+    fd = openSync(p, 'r')
+    if (key && fileKey(fstatSync(fd)) !== key) return ''
+    const b = Buffer.alloc(n)
     const got = readSync(fd, b, 0, n, offset)
     return b.subarray(0, got).toString('utf8')
   } catch { return '' } finally { if (fd !== undefined) closeSync(fd) }
@@ -41,11 +43,47 @@ export function codexUserRecordCarries(r: any, message: string): boolean {
   return Array.isArray(r.payload.content) && r.payload.content.some((c: any) => c?.type === 'input_text' && typeof c.text === 'string' && normalize(c.text) === normalize(message))
 }
 
+// Only the observation concurrent with the final readiness capture can
+// authorize a pin. A slow probe cannot delay paste or mutate durable custody.
+export async function captureWithRollout<T>(capture: () => Promise<T>, pid: number | undefined, home: string, cwd: string) {
+  const state = capture()
+  let pin: { rollout: string; rolloutKey: string; rolloutId: string } | undefined
+  let closed = false
+  let probe
+  try {
+    if (pid) probe = execFile('/usr/sbin/lsof', ['-Fn', '-a', '-p', String(pid)], { timeout: 1000, encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        if (closed || error || stderr.trim() || !stdout.endsWith('\n')) return
+        try {
+          const prefix = 'n' + join(canonical(home), 'sessions') + '/'
+          const files = [...new Set(stdout.split('\n').filter(l => l.startsWith(prefix) && l.endsWith('.jsonl')))]
+          if (files.length !== 1) return
+          const rollout = files[0]!.slice(1)
+          const rolloutKey = fileKey(statSync(rollout))
+          const meta = JSON.parse(readFirstLine(rollout) ?? '{}')
+          if (meta?.type !== 'session_meta' || !meta.payload?.id || typeof meta.payload.id !== 'string'
+            || typeof meta.payload.cwd !== 'string' || canonical(meta.payload.cwd) !== canonical(cwd)) return
+          pin = { rollout, rolloutKey, rolloutId: meta.payload.id }
+        } catch { /* unbound */ }
+      })
+  } catch { /* missing lsof is not a delivery refusal */ }
+  try { return { state: await state, pin } } finally {
+    closed = true
+    if (probe && probe.exitCode === null && !probe.killed) probe.kill()
+  }
+}
+
 /** Snapshot offsets BEFORE paste. A later session file is included from zero (fresh rollouts are lazy). */
 export function codexReceiptBaseline(home: string, cwd: string, message: string, saved?: ReceiptSnapshot, rollout = saved?.rollout) {
   const root = join(home, 'sessions'), target = canonical(cwd)
   const candidates = (): string[] => {
-    if (rollout) return canonical(codexSessionCwd(rollout) ?? '') === target ? [rollout] : []
+    if (rollout) {
+      try {
+        if (saved?.rolloutKey && fileKey(statSync(rollout)) !== saved.rolloutKey) return []
+        if (saved?.rolloutId && JSON.parse(readFirstLine(rollout) ?? '{}')?.payload?.id !== saved.rolloutId) return []
+        return canonical(codexSessionCwd(rollout) ?? '') === target ? [rollout] : []
+      } catch { return [] }
+    }
     const out: string[] = []
     const visit = (dir: string) => {
       let entries
@@ -62,10 +100,13 @@ export function codexReceiptBaseline(home: string, cwd: string, message: string,
   const history = join(home, 'history.jsonl'), historyOffset = saved?.historyOffset ?? size(history)
   // Cold rollouts can be created after paste. Never infer ownership from
   // cwd/mtime; use the post-baseline full submission to identify the thread.
-  function submittedFile() {
-    const ids = new Set(rows(tail(history, historyOffset))
+  function submissionIds() {
+    return new Set(rows(tail(history, historyOffset))
       .filter(r => typeof r?.text === 'string' && normalize(r.text) === normalize(message))
       .map(r => r.session_id))
+  }
+  function submittedFile() {
+    const ids = submissionIds()
     const [id] = ids
     if (ids.size !== 1 || typeof id !== 'string' || !id) return
     const files = candidates().filter(p => {
@@ -75,10 +116,14 @@ export function codexReceiptBaseline(home: string, cwd: string, message: string,
     return files.length === 1 ? files[0] : undefined
   }
   return {
-    snapshot: { rollout, offsets: [...offsets.entries()], historyOffset },
+    snapshot: { rollout, rolloutKey: saved?.rolloutKey, rolloutId: saved?.rolloutId, offsets: [...offsets.entries()], historyOffset },
     landed: () => {
+      if (saved?.rolloutId) {
+        const ids = submissionIds()
+        if (ids.size && (ids.size !== 1 || !ids.has(saved.rolloutId))) return false
+      }
       const p = rollout ? candidates()[0] : submittedFile()
-      return !!p && rows(tail(p, offsets.get(p) ?? 0)).some(r => codexUserRecordCarries(r, message))
+      return !!p && rows(tail(p, offsets.get(p) ?? 0, saved?.rolloutKey)).some(r => codexUserRecordCarries(r, message))
     },
     // History alone is not a receipt; the live queue path also requires native UI evidence.
     submitted: () => !!submittedFile(),
@@ -212,8 +257,8 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
     message += `\n[iapeer deliveryId=${id}]`
     const parent = Number(token.trim().split(/\s/)[0])
     const children = spawnSync('pgrep', ['-P', String(parent)], { encoding: 'utf8' }).stdout?.trim().split(/\s+/).map(Number).filter(n => n > 0) ?? []
-    const rollout = children.length === 1 ? codexNativeSession(children[0]!, spec.cwd, { CODEX_HOME: home })?.file : undefined
-    const receipt = codexReceiptBaseline(home, spec.cwd, message, undefined, rollout)
+    let receipt = codexReceiptBaseline(home, spec.cwd, message)
+    let pin: Pick<ReceiptSnapshot, 'rollout' | 'rolloutKey' | 'rolloutId'> | undefined
     record = { id, identity, token, home, cwd: spec.cwd, message, deliveryOrigin, snapshot: receipt.snapshot,
       nativeProcesses: children.map(pid => ({ pid, token: pidStartToken(pid) })),
       embeddedNative: Array.isArray(spec.argv) && spec.argv.includes('--no-daemon'),
@@ -222,10 +267,23 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
     // unknown, never a retryable refusal. Recovery reconciles even a crash during send.
     writeAcceptance(runDir, record)
     const result = await confirmCodexDelivery(message, {
-      ...receipt,
+      landed: () => receipt.landed(),
+      submitted: () => receipt.submitted(),
       inputWait: stats => { record!.inputWait = stats },
-      beforeSend: () => { record!.status = 'sending'; writeAcceptance(runDir, record!) },
-      state: () => captureHostState(runDir, identity),
+      beforeSend: () => {
+        if (pin) {
+          Object.assign(record!.snapshot, pin)
+          receipt = codexReceiptBaseline(home, spec.cwd, message, record!.snapshot)
+        }
+        record!.status = 'sending'; writeAcceptance(runDir, record!)
+      },
+      state: async () => {
+        const capture = () => captureHostState(runDir, identity)
+        if (record!.status !== 'prepared') return capture()
+        const observed = await captureWithRollout(capture, children.length === 1 ? children[0] : undefined, home, spec.cwd)
+        pin = observed.pin
+        return observed.state
+      },
       send: () => deliverToHost(runDir, identity, message, { canSubmit: safeInput, valid: () =>
         (!deliveryOrigin?.untilMs || Date.now() < deliveryOrigin.untilMs) &&
         (deliveryOrigin?.origin !== 'notifier.monitor' || !!valid) && (!valid || valid()) && safeInput() }),
