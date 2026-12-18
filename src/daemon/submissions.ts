@@ -1,5 +1,4 @@
 import { formatSentAt } from '../codec/index.ts'
-import { randomUUID } from 'node:crypto'
 import { err, ok } from '../core/errors.ts'
 import { parseSessionName } from '../core/socket.ts'
 import { IAPEER_VERSION } from '../core/version.ts'
@@ -36,11 +35,33 @@ export function submissions(
   let worker = ''
   const running = new Map<string, Promise<void>>()
   const warnAfter = composerQueueForceTimeoutMs(env)
-  const notices = new Set<Promise<void>>()
+  // Closing the listener and cancelling the timer do not join callbacks
+  // already inside a route or supervision pass. Keep the journal open for
+  // their leave() calls; otherwise active stays nonzero and even a clean
+  // same-process restart sees a live worker forever.
+  const leases = new Set<Promise<void>>()
+  let closing = false
   const report = (requestId: string, to: string, state: string, reason?: string, deliveryId?: string) =>
     appendDeliveryEvent(cfg.eventLogDir, { ev: 'submission', requestId, to, state, reason, deliveryId })
   const queue: ComposerQueueRouteDeps = {
-    enter: () => (worker ? store.enter(worker) : undefined),
+    enter: () => {
+      if (!worker || closing) return
+      const leave = store.enter(worker)
+      if (!leave) return
+      let done!: () => void
+      const lease = new Promise<void>((resolve) => {
+        done = resolve
+      })
+      leases.add(lease)
+      return () => {
+        if (!leases.delete(lease)) return
+        try {
+          leave()
+        } finally {
+          done()
+        }
+      }
+    },
     hasPending: (identity) => !!store.depth(parseSessionName(identity)?.personality ?? ''),
     behind: (target) => !!store.depth(target),
     tryEnqueue: async (args) => {
@@ -49,8 +70,7 @@ export function submissions(
       if (args.validateSelection && !args.validateSelection()) return err('route changed; message NOT queued')
       const token = hostSessionToken(target.address, env, cfg.supervisorRunDir)
       if (!token || !inflight || !sentAt) return err('missing session or payload; message NOT queued')
-      const requestId = randomUUID()
-      const result = store.admit(caller.address, requestId, {
+      const result = store.admitLocal(caller.address, {
         caller: { personality: caller.personality, runtime: caller.runtime },
         senderCwd: caller.cwd,
         cwd: peer.cwd,
@@ -63,7 +83,11 @@ export function submissions(
         },
         pinned: { runtime: target.runtime, token, sentAt, taskId: inflight.failoverTaskId },
       })
-      if (result.state !== 'queued') return err('request conflict; message NOT queued')
+      const { requestId } = result
+      if (result.state !== 'queued') {
+        report(requestId, peer.personality, result.state, result.reason)
+        return err(`submission ${result.state}: ${result.reason ?? 'conflict'}; message NOT queued`)
+      }
       return ok({
         ok: true,
         delivered_to: { personality: peer.personality, runtime: target.runtime },
@@ -112,13 +136,9 @@ export function submissions(
       if (state === 'review' && notify && reason !== 'native-pending') {
         const leave = queue.enter?.()
         if (leave) {
-          const notice = notifyReview(notify, target, id)
+          void notifyReview(notify, target, id)
+            .finally(leave)
             .catch(() => {})
-            .finally(() => {
-              notices.delete(notice)
-              leave()
-            })
-          notices.add(notice)
         }
       }
     }
@@ -209,7 +229,12 @@ export function submissions(
   function tick() {
     try {
       const c = store.control()
-      if (!worker || worker !== c.worker || c.pause) return
+      if (!worker || worker !== c.worker) return
+      // After transient disk failure, the worker may have returned without
+      // being able to record a result. Never requeue an uncertain paste.
+      for (const { requestId } of store.orphanClaims(running))
+        store.finish(worker, requestId, 'review', 'storage-error')
+      if (c.pause) return
       for (const row of store.pendingProofs()) {
         if (
           proven(row.target, row.runtime, row.deliveryId) &&
@@ -236,7 +261,8 @@ export function submissions(
       return async () => {
         clearInterval(timer)
         await Promise.allSettled([...running.values()])
-        await Promise.allSettled([...notices])
+        closing = true
+        await Promise.all([...leases])
         store.unregister(worker)
         store.close()
       }

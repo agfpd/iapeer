@@ -114,7 +114,7 @@ function stage(v: number) {
       return { state: 'verified' as const }
     },
   }
-  if (v === 183 && existsSync(bin)) {
+  if (v === 184 && existsSync(bin)) {
     assert(previousSupportsQueue(env))
     assert.equal(hash(bin + '.prev'), hash(src))
     assert.equal(rollbackIapeer(env, gates).status, 'rolled-back')
@@ -122,7 +122,7 @@ function stage(v: number) {
   } else {
     const result = installIapeer(src, env, { ...gates, build: (from, to) => copyFileSync(from, to) })
     assert.equal(result.binPath, bin)
-    if (v === 184) assert.equal(hash(bin + '.prev'), hash(path('core183')))
+    if (v === 185) assert.equal(hash(bin + '.prev'), hash(path('core184')))
   }
   assert.equal(hash(src), hash(bin))
 }
@@ -234,13 +234,13 @@ try {
     path('source/.iapeer/peer-profile.json'),
     JSON.stringify({ personality: 'source', default_runtime: 'telegram', runtimes: ['telegram', 'web'] }),
   )
-  const first = baseline ? 182 : 183
+  const first = baseline ? 182 : 184
   build(first)
-  if (!baseline) build(184)
+  if (!baseline) build(185)
   stage(first)
   await start(first)
   const db = new SubmissionStore(loadLifecycleConfig(env).stateDir)
-  const telegram = async (args: string[]) => {
+  const telegram = async (args: string[], expected = 0) => {
     const proc = Bun.spawn([bin, ...args], {
       env: { ...env, PEER_IDENTITY: 'telegram-source' },
       cwd: path('source'),
@@ -248,17 +248,33 @@ try {
       stderr: 'pipe',
     })
     const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
-    assert.equal(code, 0, JSON.stringify({ args, code, out, err }))
+    assert.equal(code, expected, JSON.stringify({ args, code, out, err }))
     return JSON.parse(out)
   }
-  if (!baseline) assert((await telegram(['submission', '--protocol'])).ready)
+  const protocol = !baseline && await telegram(['submission', '--protocol'])
+  if (!baseline) assert(protocol.ready && protocol.version === 2)
+  let counter = 0
+  if (!baseline) {
+    const id = 'v2:1:' + crypto.randomUUID()
+    const pin = ['--store-id', protocol.storeId]
+    const attempt = ['submit', 'canary', '--message', 'probe-rejected', '--request-id']
+    assert.equal((await telegram([...attempt, crypto.randomUUID()], 4)).state, 'expired')
+    assert.equal((await telegram([...attempt, id, '--store-id', crypto.randomUUID()], 6)).reason, 'store-id')
+    assert.equal((await telegram([...attempt, 'v2:2:' + crypto.randomUUID(), ...pin], 6)).reason, 'sequence')
+    assert.equal((await telegram([...attempt, id, ...pin, '--attachment', path('absent')], 2)).reason, 'attachment-invalid')
+    for (const extra of [[], ['--release'], ['--release']])
+      assert.equal((await telegram(['submission', id, ...pin, ...extra], 2)).reason, 'attachment-invalid')
+    counter = (await telegram(['submission', '--protocol'])).maxAccepted
+    assert.equal(counter, 1)
+  }
   const ids = new Map()
   const submit = async (letter: string) => {
-    const id = ids.get(letter) ?? crypto.randomUUID()
+    const id = ids.get(letter) ?? 'v2:' + (++counter) + ':' + crypto.randomUUID()
     ids.set(letter, id)
     const r = await telegram([
       'submit',
       'canary',
+      '--store-id', protocol.storeId,
       '--request-id',
       id,
       '--message',
@@ -374,17 +390,17 @@ try {
     }
     const updated = await updateIapeer({
       env,
-      currentVersion: '0.4.183',
-      resolveVersion: () => '0.4.184',
+      currentVersion: '0.4.184',
+      resolveVersion: () => '0.4.185',
       runInstall: () => {
         assert.equal(order(), 'B')
-        stage(184)
+        stage(185)
         return true
       },
       verifyInstalledSignature: () => {},
       restartDaemon: () => ({ state: 'restarted' }),
       waitHealthy: async () => {
-        await restart(184, 'F')
+        await restart(185, 'F')
         return { healthy: true }
       },
       recycleInfraJobs: () => [],
@@ -405,19 +421,19 @@ try {
     await until(() => events('canary').includes('paste:G'))
     await withQueueHandoff(env, async (mark) => {
       assert.equal(order(), prefix + 'G')
-      stage(183)
+      stage(184)
       mark()
-      await restart(183, 'H')
+      await restart(184, 'H')
     })
     await until(() => !db.depth('canary'), 15000)
     assert.equal(order(), prefix + 'GH')
-    assert.equal((await telegram(['submission', ids.get('H')])).state, 'delivered')
+    assert.equal((await telegram(['submission', ids.get('H'), '--store-id', protocol.storeId])).state, 'delivered')
     writeFileSync(path('canary/hide'), '')
     await submit('I')
     await submit('J')
     await until(() => db.outstanding().some((r: any) => r.state === 'review'), 25000)
     await stopDaemon()
-    await start(183)
+    await start(184)
     await Bun.sleep(1200)
     assert.equal(order(), prefix + 'GHI')
     assert.equal((await submit('I')).state, 'review')

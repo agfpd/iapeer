@@ -1,4 +1,4 @@
-# 27 — Local queue handoff v1
+# 27 — Bounded local queue handoff v2
 
 A successful composer queue ACK (MCP or fleet) transfers custody, not
 proof of receipt. The daemon and opt-in Telegram CLI share a durable FIFO
@@ -8,24 +8,38 @@ deduplication is implied for two independent legacy tool invocations.
 The stateless worker FIFO, operator commands and router targets are not
 new submission targets.
 
-* Probe `iapeer submission --protocol` before enabling the bridge. Require
-  version 1 and ready=true. Keep the choice sticky across restarts.
-* `iapeer submit PEER --request-id UUID --message-file FILE [--topic T]
-  [--runtime RT] [--attachment ABS]…`, then `iapeer submission UUID`.
-  Same local cwd/profile and environment as send, no --from. The local
-  operator and same-uid filesystem are trusted, not a remote API.
-  Persist a lowercase UUID and immutable payload before acknowledging
-  the upstream platform. Retry only that tuple after a lost response;
-  a status miss can race the first writer. Do not fall back to send.
-* stdout JSON requestId/state, optional reason/runtime/deliveryId. Exit 0:
-  queued, sending, delivered, review or cancelled. Exit 2 not-accepted
-  (invalid-input, invalid-target, attachment-invalid, unknown-id); 3 conflict.
-  Anything else is indeterminate. Unknown owners do not see the record.
-  A copied attachment becomes ordinary recipient-owned state. Terminal
-  tombstones retain the digest, not an extra copy of the body or files.
+* Probe `iapeer submission --protocol` from the registered Telegram owner.
+  Require version 2, ready=true, pin storeId (UUID) and reconcile maxAccepted
+  (per owner, starts at zero, includes definitive rejections). Stop and alert
+  on store change, missing history or counter divergence. Never reset either
+  side independently. One durable allocating writer per owner.
+* `iapeer submit PEER --request-id ID --store-id UUID --message-file FILE
+  [--topic T] [--runtime RT] [--attachment ABS]…`, status via
+  `iapeer submission ID --store-id UUID`. Same cwd/profile as send. Persist
+  source, bytes, immutable tuple and ID before first attempt. ID =
+  v2:N:lowercase-uuid; N canonical decimal safe integer, exactly maxAccepted+1
+  at admission. Never reuse N. Serialize first admissions through definite
+  acceptance or rejection; independently poll existing work and release
+  terminals even under pressure. Never fall back to send. 16000 UTF-16 units,
+  20 attachments, each at most 20 MiB for submit; encoded job <=256 KiB.
+* JSON requestId/state plus optional reason/runtime/deliveryId. Exit 0:
+  queued/sending/review/delivered/cancelled. Exit 2 not-accepted: invalid-input,
+  invalid-target, attachment-invalid are durable terminal rejections for valid
+  v2 IDs; unknown-id on status is a miss which can race admission. Retry only
+  the same uncertain tuple. Exit 3 conflict: stop and reconcile. Exit 4 expired:
+  forgotten or fenced ID, never executed again; outside release reconciliation
+  stop and alert, never silently discard or renumber. Exit 5 retryable/capacity:
+  warn, back off, retain input without ACK and retry same ID. Exit 6 blocked
+  (sequence/store-id): stop and reconcile. Other errors are indeterminate.
+* After committing a terminal result locally persist a release obligation:
+  repeat status with --release until the terminal result or expired. Release
+  does not change nonterminal state. Only released terminals and internal
+  terminals (no external client) can be evicted oldest completion first.
+  A lost reply cannot authorize eviction. A missing old v1 UUID is fenced;
+  no new UUID-only admissions. No independent replay for MCP/fleet.
 * Only the head can run. A native uncertainty holds subsequent work.
   Operator-only adjudication after independent verification:
-  `iapeer resolve-submission UUID --outcome delivered|cancelled`.
+  `iapeer resolve-submission ID --outcome delivered|cancelled`.
   Neither action sends anything. No deadline authorizes replay.
 * A compatible update or rollback stops new claims, waits for active sends
   to settle, and leaves unstarted work on disk for the next worker.
@@ -44,10 +58,28 @@ directories, addressing, text, topic and content-addressed attachment
 paths (basename + SHA-256). Keep the original attachment until acceptance.
 The spool is the usual recipient inbox, **not** another archive in this
 database. Existing native transcripts, acceptance records, ordinary
-inflight state and backups have their own retention. Terminal rows retain
-request ID, owner, destination, digest, timing/order, result/receipt and
-bounded routing metadata. No TTL on dedup. No idle purge of undelivered
-work. A crash before acceptance may leave an ordinary inbox copy.
+inflight state and backups have their own retention.
+
+The 64 MiB limit is on logical queue file lengths, not
+filesystem free space, allocation units or snapshots. Ordinary routeSend
+recipient copying before route selection is outside this budget. No TTL
+on unresolved work. External disk exhaustion still requires restoring space.
+A crash before acceptance may leave an ordinary inbox copy.
+
+Every writer checks SQLite DELETE mode, 4096-byte pages, a 3072-page
+ceiling (12 MiB including indexes, counters and free pages), memory temp
+storage and disabled cache spill. Budget 14 MiB each for the rollback
+journal and statement scratch, 20 MiB for the single submit stage, 4 MiB
+margin. Only one writer can stage, and only after provisional admission.
+The next writer reuses a crash leftover; worker startup removes it. No
+online vacuum or database copy. Dequeue verifies inbox hashes in place.
+The admission estimate reserves 64 pages shared, 12 pages per unresolved
+job (bounded result, hold and index updates), plus encoded payload pages.
+On pressure, reclaim eligible batches in completion order (admission order
+for imported v1 terminals with unknown completion time). The file need not
+shrink. Unreleased external terminals, disputed work and permanent owner
+watermarks can exhaust admission space. Restore bridge reconciliation,
+settle disputes using evidence, or stop; never discard these rows manually.
 
 From a local operator terminal outside a peer environment:
 
@@ -68,7 +100,7 @@ From a local operator terminal outside a peer environment:
    If a separate native acceptance case remains open, adjudicate that
    case too using the normal delivery procedure. If evidence is
    inconclusive, **keep review**. If proven received, use
-   `iapeer resolve-submission UUID --outcome delivered`; to deliberately
+   `iapeer resolve-submission ID --outcome delivered`; to deliberately
    abandon the item use `--outcome cancelled`. Both clear the body,
    retain the decision and release the tail without a resend. An
    explicitly authorized new send is a different request.
@@ -82,37 +114,30 @@ From a local operator terminal outside a peer environment:
 
 ## Maintenance and recovery
 
-The v1 updater closes claim and volatile MCP/fleet admission atomically,
-then waits up to 90 s for active tool routes, supervision and sends.
-Timeout aborts before replacing bytes. It is not a drain of every process
-on the host. The local Telegram verb can still commit. During the socket
-gap the bridge must retain requests not yet acknowledged and reconcile
-by UUID. No transparent legacy tool retry on disconnect. After a swap
-the daemon must pass health checks and register a new worker generation.
-Failure leaves dispatch paused; recover via a compatible
-`iapeer update --foundation-only --force` or `iapeer rollback`. Restarting
-a worker is not itself permission to clear a maintenance pause.
-
-For the **first** migration from .181 there is no barrier in the old
-binary. Arrange the operator window: stop new legacy senders, keep upstream
-updates unacknowledged, allow old sends to finish, reconcile every queued
-acceptance and unknown outcome, isolate the bridges through the restart.
-Do not infer drain from silence. If the first v1 cannot start, keep the
-upstream paused. From the installed v1 CLI run `iapeer rollback --legacy-offline`
-only under that same operator isolation, after checking the .prev
-provenance. This exceptional path preserves the journal frozen; it is not
-a downgrade of queued jobs. If the CLI itself cannot run, recover a known
-good published binary through the host's independent maintenance path,
-without deleting state. Use only the bridge's explicit legacy-new-only
-mode for **new** inputs after reconciliation. Do not bypass unresolved v1
-work in the same conversation. Once a compatible worker is restored,
-check daemon version, health, bridge identities and outstanding jobs.
-`iapeer resolve-submission --resume` releases an abandoned pause only for
-a live same-version idle worker without a live updater; use after these
-checks. Verify `submission --protocol`, resume v1 and reconcile the original
-IDs. This does not release review items.
+Only v2-to-v2 swaps use the automatic maintenance barrier. For .183/.20
+stop ingress and drain BOTH stores (including uncertain inputs, reviews and
+claims), stop old writers, test on an isolated copy, keep a coordinated
+offline backup. With old worker unregistered and no pause explicitly run
+`iapeer resolve-submission --upgrade-v2` from the new binary offline. Do
+not use the .183 online updater for this transition. A fresh empty store
+starts at v2. Start the v2 worker and verify the bridge probe before ingress.
+Migration fences old SQL writers. Abort before migration if too large,
+busy or unresolved. No downgrade to .183/.20 after switching; recover
+forward with compatible binaries and the same journals. Never restore
+a stale counter or clear a pause to bypass an uncertain delivery.
+`iapeer resolve-submission --resume` requires an idle same-version live
+worker and an abandoned maintenance pause.
 
 ## Reproduction (macOS, Bun, sandbox only)
+
+Run `IAPEER_TEST_SANDBOX=1 bun test src/daemon/submissionBudget.test.ts`
+for turnover with a 128-page main database, capacity, release, replay,
+attachment integrity and injected SQLITE_FULL. Run
+`IAPEER_TEST_SANDBOX=1 bun scripts/proof-submission-budget.ts` for
+real .183 writer fencing and SIGKILL with a full-size stage. Add
+`--stress` for 5,000 submissions at production settings, filling to
+backpressure, settling, releasing and retrying. The reported file peak
+samples committed states, not the transient journal high-water mark.
 
 Run `IAPEER_TEST_SANDBOX=1 bun scripts/proof-submission.ts --baseline`
 with tag v0.4.182 locally, then the same command without `--baseline`.

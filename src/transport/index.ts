@@ -81,7 +81,7 @@ import {
 } from './originGuard.ts'
 import { keysToBytes } from '../supervisor/protocol.ts' // pure send-keys-vocab→pty-byte translation (boot-driver slice a), @xterm-free
 import { paneLogComposerOccupied } from '../launch/readyGateModel.ts' // spawn-flip Ф0b-3 slice 3c: hosted busy-composer detector (slice 2). @xterm dynamic-loaded inside it → warm path stays @xterm-free with the flip off
-import { spoolAttachments } from './attachments.ts'
+import { spoolAttachments, verifiedCopies } from './attachments.ts'
 
 export {
   ATTACHMENT_SPOOL_DIR,
@@ -2201,7 +2201,7 @@ async function routeSendInner(
     const armed = armedOrigin(caller.personality, peer.personality, { env })
     const intendedRt = runtime ?? peer.runtime
     if (armed && armed.rt !== intendedRt) {
-      const spooled = spoolAttachments(attachmentsResult.value, peer.personality, env)
+      const spooled = (deps.submission ? verifiedCopies : spoolAttachments)(attachmentsResult.value, peer.personality, env)
       if (!spooled.ok) return spooled
       const held = holdSend(
         caller.address,
@@ -2225,7 +2225,7 @@ async function routeSendInner(
   // envelope. Every path below (including ephemeral/composer queues and bridge
   // runtimes) therefore has the same durability semantics. Copy failure is a
   // synchronous NOT-delivered error; no route side effect has happened yet.
-  const spooled = spoolAttachments(attachmentsResult.value, peer.personality, env)
+  const spooled = (deps.submission ? verifiedCopies : spoolAttachments)(attachmentsResult.value, peer.personality, env)
   if (!spooled.ok) return spooled
 
   // Stamped ONCE at router acceptance: the same instant travels as the envelope's

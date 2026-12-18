@@ -70,10 +70,11 @@ function copyOne(
   source: string,
   recipient: string,
   env: NodeJS.ProcessEnv,
+  stage?: { path: string; max: number; digest: string },
 ): { path: string; sha256: string } {
   const inbox = attachmentInboxDir(recipient, env)
   mkdirSync(inbox, { recursive: true, mode: DIR_MODE })
-  const tmp = join(inbox, `.incoming-${process.pid}-${randomUUID()}`)
+  const tmp = stage?.path ?? join(inbox, `.incoming-${process.pid}-${randomUUID()}`)
   let sourceFd: number | undefined
   let targetFd: number | undefined
   try {
@@ -81,12 +82,16 @@ function copyOne(
     const sourceStat = fstatSync(sourceFd)
     if (!sourceStat.isFile()) throw new Error('source is not a regular file')
 
+    if (stage) rmSync(tmp, { force: true })
+    let total = 0
     targetFd = openSync(tmp, 'wx', FILE_MODE)
     const hash = createHash('sha256')
     const buffer = Buffer.allocUnsafe(COPY_BUFFER_BYTES)
     while (true) {
       const read = readSync(sourceFd, buffer, 0, buffer.length, null)
       if (read === 0) break
+      total += read
+      if (stage && total > stage.max) throw Error('attachment grew during staging')
       hash.update(buffer.subarray(0, read))
       let written = 0
       while (written < read) {
@@ -104,6 +109,7 @@ function copyOne(
     sourceFd = undefined
 
     const sha256 = hash.digest('hex')
+    if (stage && sha256 !== stage.digest) throw Error('attachment changed during staging')
     const hashDir = join(inbox, sha256)
     mkdirSync(hashDir, { recursive: true, mode: DIR_MODE })
     const path = join(hashDir, basename(source))
@@ -160,4 +166,46 @@ export function purgeAttachmentInbox(
   const removed = existsSync(path)
   rmSync(path, { recursive: true, force: true })
   return { path, removed }
+}
+
+
+// Plan without creating files. Commit under the submission writer lock
+// only after sizing admission. Dequeue verifies the same paths in place.
+export function planCopies(sources: readonly string[], recipient: string, env: NodeJS.ProcessEnv, max = Infinity) {
+  const paths: string[] = [], sha256: string[] = []
+  for (const source of sources) {
+    const fd = openSync(source, 'r')
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.size > max) throw Error('invalid attachment')
+      const hash = createHash('sha256')
+      const buffer = Buffer.allocUnsafe(COPY_BUFFER_BYTES)
+      let total = 0
+      for (;;) {
+        const n = readSync(fd, buffer, 0, buffer.length, null)
+        if (!n) break
+        if ((total += n) > max) throw Error('oversized attachment')
+        hash.update(buffer.subarray(0, n))
+      }
+      const digest = hash.digest('hex')
+      sha256.push(digest)
+      paths.push(join(attachmentInboxDir(recipient, env), digest, basename(source)))
+    } finally {
+      closeSync(fd)
+    }
+  }
+  return {
+    paths, sha256,
+    publish(path: string) {
+      sources.forEach((source, i) => copyOne(source, recipient, env, { path, max, digest: sha256[i]! }))
+    },
+  }
+}
+
+export function verifiedCopies(sources: readonly string[], recipient: string, env: NodeJS.ProcessEnv): Result<SpooledAttachments> {
+  try {
+    const { paths, sha256 } = planCopies(sources, recipient, env)
+    if (paths.every((path, i) => path === sources[i])) return ok({ paths, sha256 })
+  } catch { /* fail closed into review */ }
+  return err('submission attachment verification failed')
 }

@@ -6,19 +6,19 @@ import { iapeerPrevBinPath } from '../install/index.ts'
 
 type Env = NodeJS.ProcessEnv
 
-// Before .183 even a successful restart cannot consume the new journal.
+// Before .184 even a successful restart cannot consume the new journal.
 export function supportsQueue(version: string) {
   const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version)
-  return !!parts && (+parts[1]! > 0 || +parts[2]! > 4 || (+parts[2]! === 4 && +parts[3]! >= 183))
+  return !!parts && (+parts[1]! > 0 || +parts[2]! > 4 || (+parts[2]! === 4 && +parts[3]! >= 184))
 }
 
 export function previousSupportsQueue(env: Env) {
   const file = iapeerPrevBinPath(env)
   ensureExecutableSignature(file, { env, repair: false })
-  const probe = spawnSync(file, ['submission', '--protocol'], { encoding: 'utf8', env, timeout: 5000 })
+  const probe = spawnSync(file, ['submission', '--protocol', '--binary-only'], { encoding: 'utf8', env, timeout: 5000 })
   if (probe.status !== 0) return false
   try {
-    return JSON.parse(probe.stdout).version === 1
+    return JSON.parse(probe.stdout).version === 2
   } catch {
     return false
   }

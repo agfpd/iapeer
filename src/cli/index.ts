@@ -1936,9 +1936,9 @@ const VERBS: ReadonlyArray<{ sig: string; desc: string }> = [
   },
   { sig: 'remove <peer> [--force]', desc: 'delete a peer\'s registry record (locked writer); refuses a LIVE peer unless --force' },
   { sig: 'rename <old> <new> [--force]', desc: 'rename a peer — moves the cwd folder + claude transcript + atomic registry/profile (personality = folder name); refuses a LIVE peer unless --force. Memory re-key is the provider\'s separate step.' },
-  { sig: 'submit <target> --request-id <uuid> --message-file <path>', desc: 'Durable Telegram admission. See docs/27-submission.md.' },
-  { sig: 'submission <uuid> | --protocol', desc: 'Read an owner receipt or probe submission v1.' },
-  { sig: 'resolve-submission --list | --resume | <uuid> --outcome delivered|cancelled', desc: 'Operator: inspect or resolve a held submission without resending.' },
+  { sig: 'submit <target> --request-id <id> --store-id <uuid> --message-file <path>', desc: 'Durable Telegram admission. See docs/27-submission.md.' },
+  { sig: 'submission <id> --store-id <uuid> [--release] | --protocol', desc: 'Read or release an owner receipt or probe submission v2.' },
+  { sig: 'resolve-submission --list | --resume | --upgrade-v2 | <id> --outcome delivered|cancelled', desc: 'Operator: inspect or resolve a held submission without resending.' },
   {
     sig: 'send <target> (--message <text> | --message-file <f|->) [--from <id>] [--attachment <p>]… [--topic <t>]',
     desc: 'manual IAP send (fallback)',
@@ -3146,10 +3146,9 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         const { rollbackIapeer, stampBinaryHealthy } = await import('../install/index.ts')
         const { previousSupportsQueue, withQueueHandoff } = await import('../update/handoff.ts')
         const legacy = flags['legacy-offline'] === true
-        if (legacy && (!process.stdin.isTTY || env.PEER_IDENTITY || env.PEER_RUNTIME || env.PEER_PERSONALITY))
-          throw Error('legacy recovery requires a local operator terminal during maintenance')
+        if (legacy) throw Error('legacy rollback would break submission v2 replay protection')
         return await withQueueHandoff(env, async mark => {
-          if (!legacy && !previousSupportsQueue(env)) throw Error('previous binary lacks submission v1; pause and reconcile before rollback --legacy-offline')
+          if (!previousSupportsQueue(env)) throw Error('previous binary lacks submission v2')
           const rb = rollbackIapeer(env)
           if (rb.status === 'failed') {
             errOut(`rollback failed: ${rb.reason}\n`)

@@ -359,7 +359,7 @@ export async function updateIapeer(deps: UpdateDeps = {}): Promise<UpdateResult>
   // activations, including same-version heal, use the same barrier.
   const guarded = !(env.IAPEER_TEST_SANDBOX === '1' && !env.IAPEER_ROOT)
   if (guarded && !supportsQueue(desired))
-    return { status: 'failed', from, reason: 'target lacks submission v1; use coordinated legacy recovery' }
+    return { status: 'failed', from, reason: 'target lacks submission v2; downgrade prohibited' }
   const guardedRun = async (run: (mark: (version?: string) => void) => Promise<UpdateResult>): Promise<UpdateResult> => {
     if (!guarded) return run(() => {})
     try { return await withQueueHandoff(env, run) }
