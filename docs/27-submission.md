@@ -29,7 +29,11 @@ new submission targets.
   the same uncertain tuple. Exit 3 conflict: stop and reconcile. Exit 4 expired:
   forgotten or fenced ID, never executed again; outside release reconciliation
   stop and alert, never silently discard or renumber. Exit 5 retryable/capacity:
-  warn, back off, retain input without ACK and retry same ID. Exit 6 blocked
+  no **core admission ACK**. Keep the bridge's durable input, warn, back off
+  and retry the same ID. This is independent of Telegram polling: the bridge
+  can advance the upstream offset after its own durable local commit, before
+  attempting CLI admission. If the bridge spool cannot commit, it must not
+  advance that offset. Continue status and release during pressure. Exit 6 blocked
   (sequence/store-id): stop and reconcile. Other errors are indeterminate.
 * After committing a terminal result locally persist a release obligation:
   repeat status with --release until the terminal result or expired. Release
