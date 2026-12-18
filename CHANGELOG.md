@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Submission v2 — offline transition required for existing v1 stores
+
+- Bound queue files, protect late retries with owner counters, and retain bridge
+  receipts until release. Old writers are fenced. The downloaded installer
+  refuses v1 before replacement; see [the operator runbook](docs/28-submission-upgrade.md).
+- Wait for in-flight worker leases on shutdown before unregistering.
+
 ### Fixed
 
 - **Codex usage limits exclude the same account across peers.** A positively attributed

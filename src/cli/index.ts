@@ -3227,6 +3227,8 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         // Bootstrap path — run from the src tree (`bun src/cli/index.ts install`) or
         // npx; the compiled binary cannot rebuild itself from source (its
         // import.meta.url is the binary → build fails with a clear error).
+        const { assertQueueInstallable } = await import('../daemon/submissionSchema.ts')
+        assertQueueInstallable(loadLifecycleConfig(env).stateDir)
         const { installIapeer, scaffoldHostDocs } = await import('../install/index.ts')
         const { ensureGlobalDoctrineTemplate } = await import('../init/index.ts')
         ensureGlobalIapScaffold({ env })
@@ -3248,7 +3250,8 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         let trayLine = ''
         try {
           const { installTray } = await import('../tray/index.ts')
-          const t = installTray({ env, installApp: false, launch: false })
+          const t = installTray({ env, installApp: false, launch: false,
+            probeApp: env.IAPEER_TEST_SANDBOX === '1' ? () => false : undefined })
           trayLine = `  tray plugin: ${t.wrote ? 'written' : 'unchanged'} → ${t.pluginFile} (${t.dir})\n`
         } catch (e) {
           trayLine = `  tray plugin: skipped (${e instanceof Error ? e.message : String(e)})\n`

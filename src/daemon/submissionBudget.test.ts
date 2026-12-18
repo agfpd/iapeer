@@ -1,3 +1,4 @@
+import { assertQueueInstallable } from './submissionSchema.ts'
 import { test, expect } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
@@ -203,5 +204,25 @@ test('shutdown joins a live supervision lease before unregistering the worker', 
     await make().start()()
   } finally {
     rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('installer preflight is inert on a new host; explicit migration never invents an empty DB', () => {
+  const dir = mkdtempSync('/tmp/submission-install-')
+  try {
+    assertQueueInstallable(dir)
+    expect(readdirSync(dir)).toEqual([])
+    expect(() => new SubmissionStore(dir, { upgrade: true })).toThrow()
+    expect(readdirSync(dir)).toEqual([])
+    const fresh = new SubmissionStore(dir)
+    fresh.close()
+    assertQueueInstallable(dir)
+    const file = join(dir, 'submission-v1/queue.sqlite')
+    rmSync(file)
+    expect(() => assertQueueInstallable(dir)).toThrow()
+    expect(() => new SubmissionStore(dir, { upgrade: true })).toThrow()
+    expect(existsSync(file)).toBe(false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

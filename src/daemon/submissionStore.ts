@@ -58,11 +58,11 @@ export class SubmissionStore {
   private pages: number
   constructor(stateDir: string, opts: StoreOptions = {}) {
     const dir = join(stateDir, 'submission-v1')
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    if (!opts.upgrade) mkdirSync(dir, { recursive: true, mode: 0o700 })
     const file = join(dir, 'queue.sqlite')
     this.stage = join(dir, 'incoming')
     preflight(file, this.stage)
-    this.db = new Database(file, { create: true, readwrite: true })
+    this.db = new Database(file, { create: !opts.upgrade, readwrite: true })
     try {
       chmodSync(file, 0o600)
       this.pages = configure(this.db, opts)

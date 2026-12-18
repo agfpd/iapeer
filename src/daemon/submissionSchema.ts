@@ -1,6 +1,7 @@
-import type { Database } from 'bun:sqlite'
+import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
+import { join } from 'node:path'
 
 // 12 MiB main, one rollback journal (page + 8 per original page, no
 // cache spills), even a statement journal of that size, one 20 MiB stage.
@@ -47,6 +48,7 @@ export function configure(db: Database, opts: StoreOptions) {
     if (version === 2) return
     if (version !== 0) throw Error('unsupported submission schema')
     const legacy = db.query("SELECT 1 FROM sqlite_master WHERE name='control'").get()
+    if (!legacy && opts.upgrade) throw Error('no v1 control table to migrate; verify the root')
     if (legacy) {
       if (!opts.upgrade) throw Error('offline submission --upgrade-v2 required')
       if (
@@ -91,4 +93,30 @@ export function configure(db: Database, opts: StoreOptions) {
 
 export function usedPages(db: Database) {
   return scalar(db, 'PRAGMA page_count') - scalar(db, 'PRAGMA freelist_count')
+}
+
+// This gate belongs to the downloaded package: the previous updater has
+// already paused v1 and will resume it ONLY if install fails before swap.
+// Never instantiate a writer here, not even to probe a missing database.
+export function assertQueueInstallable(stateDir: string) {
+  const dir = join(stateDir, 'submission-v1')
+  const file = join(dir, 'queue.sqlite')
+  try {
+    statSync(dir)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw e
+  }
+  preflight(file, join(dir, 'incoming'))
+  const db = new Database(file, { readonly: true })
+  try {
+    if (scalar(db, 'PRAGMA user_version') !== 2)
+      throw Error(
+        'submission v1: offline operator upgrade required before install; keep the old stack. See docs/28-submission-upgrade.md in the new package',
+      )
+    if (!db.query('SELECT storeId FROM ledger, workerControl WHERE singleton=1 AND storeId IS NOT NULL').get())
+      throw Error('incomplete submission v2 journal; stop and investigate')
+  } finally {
+    db.close()
+  }
 }

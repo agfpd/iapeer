@@ -118,6 +118,8 @@ From a local operator terminal outside a peer environment:
 
 ## Maintenance and recovery
 
+For .183 and Telegram .20 use the [offline transition runbook](28-submission-upgrade.md).
+
 Only v2-to-v2 swaps use the automatic maintenance barrier. For .183/.20
 stop ingress and drain BOTH stores (including uncertain inputs, reviews and
 claims), stop old writers, test on an isolated copy, keep a coordinated
