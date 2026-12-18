@@ -36,7 +36,7 @@ The daemon's supervisory tick is fixed — once a minute, not configurable.
 |---|---|---|
 | `IAP_HOST_LIVENESS_GRACE_MS` | `4000` | How long to wait for confirmation that a session accepted a message before treating it as dead. |
 | `IAP_LIVENESS_GRACE_MS` | `3000` | The liveness-check window for a busy session (by the conversation-history shift). |
-| `IAPEER_COMPOSER_QUEUE_TIMEOUT_MS` | `120000` | How long the composer queue waits for the input field to free before force-delivering. |
+| `IAPEER_COMPOSER_QUEUE_TIMEOUT_MS` | `120000` | Daemon FIFO: warn once in delivery.log after this wait. Never force a paste into a draft. See [handoff](27-submission.md). |
 | `IAPEER_COMPOSER_QUEUE_POLL_MS` | `500` | The poll frequency of the input field in the composer queue. |
 
 ### Paths and binaries

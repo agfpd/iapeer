@@ -34,6 +34,7 @@ import { connect } from 'net'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { isInfraRuntime } from '../core/constants.ts'
+import { supportsQueue, withQueueHandoff } from './handoff.ts'
 import { IapError } from '../core/errors.ts'
 import { IAPEER_VERSION } from '../core/version.ts'
 import { iapeerBinPath, stampBinaryHealthy } from '../install/index.ts'
@@ -354,6 +355,16 @@ export async function updateIapeer(deps: UpdateDeps = {}): Promise<UpdateResult>
         : `could not resolve the latest ${IAPEER_PACKAGE} version from npm (offline / registry error)`,
     }
   }
+  // Old DI-only tests have neither daemon nor sandbox root. All real
+  // activations, including same-version heal, use the same barrier.
+  const guarded = !(env.IAPEER_TEST_SANDBOX === '1' && !env.IAPEER_ROOT)
+  if (guarded && !supportsQueue(desired))
+    return { status: 'failed', from, reason: 'target lacks submission v1; use coordinated legacy recovery' }
+  const guardedRun = async (run: (mark: (version?: string) => void) => Promise<UpdateResult>): Promise<UpdateResult> => {
+    if (!guarded) return run(() => {})
+    try { return await withQueueHandoff(env, run) }
+    catch (e) { return { status: 'failed', from, reason: e instanceof Error ? e.message : 'queue handoff failed' } }
+  }
   const verifyInstalled = (): string | undefined => {
     try {
       if (deps.verifyInstalledSignature) deps.verifyInstalledSignature(env)
@@ -375,52 +386,60 @@ export async function updateIapeer(deps: UpdateDeps = {}): Promise<UpdateResult>
     if (!live || live === from) {
       return { status: 'already-latest', from, latest: desired }
     }
+    return guardedRun(async mark => {
+      mark(desired)
+      const d = (deps.restartDaemon ?? cycleDaemon)(env)
+      const settled = await settleDaemon(d, env, deps)
+      if (guarded && !settled.healthy) throw Error(settled.reason ?? 'no replacement daemon; queue paused')
+      return {
+        status: 'updated',
+        from: live,
+        to: desired,
+        latest: desired,
+        daemon: d.state,
+        healthy: settled.healthy,
+        infra: settled.infra,
+        healedStaleDaemon: live,
+        reason: settled.reason,
+      }
+    })
+  }
+
+  return guardedRun(async mark => {
+    const runInstall = deps.runInstall ?? defaultRunInstall
+    if (!runInstall(desired, env)) {
+      // NB: the installer is the DETERMINISTIC pack+build path (no npx — see
+      // defaultRunInstall); the most common cause right after a publish is the npm
+      // CDN tarball lagging the version metadata (`npm view` can already show the
+      // version while `npm pack` still fails; a retry ~1 min later succeeds).
+      return {
+        status: 'failed',
+        from,
+        latest: desired,
+        reason:
+          `deterministic install of ${IAPEER_PACKAGE}@${desired} failed (npm pack/deps/build) — ` +
+          `if just published, the registry tarball may still be propagating; retry in ~1 min`,
+      }
+    }
+
+    const signatureFailure = verifyInstalled()
+    if (signatureFailure) return { status: 'failed', from, latest: desired, reason: signatureFailure }
+
+    mark(desired)
     const d = (deps.restartDaemon ?? cycleDaemon)(env)
     const settled = await settleDaemon(d, env, deps)
+    if (guarded && !settled.healthy) throw Error(settled.reason ?? 'no replacement daemon; queue paused')
     return {
       status: 'updated',
-      from: live,
+      from,
       to: desired,
       latest: desired,
       daemon: d.state,
       healthy: settled.healthy,
       infra: settled.infra,
-      healedStaleDaemon: live,
       reason: settled.reason,
     }
-  }
-
-  const runInstall = deps.runInstall ?? defaultRunInstall
-  if (!runInstall(desired, env)) {
-    // NB: the installer is the DETERMINISTIC pack+build path (no npx — see
-    // defaultRunInstall); the most common cause right after a publish is the npm
-    // CDN tarball lagging the version metadata (`npm view` can already show the
-    // version while `npm pack` still fails; a retry ~1 min later succeeds).
-    return {
-      status: 'failed',
-      from,
-      latest: desired,
-      reason:
-        `deterministic install of ${IAPEER_PACKAGE}@${desired} failed (npm pack/deps/build) — ` +
-        `if just published, the registry tarball may still be propagating; retry in ~1 min`,
-    }
-  }
-
-  const signatureFailure = verifyInstalled()
-  if (signatureFailure) return { status: 'failed', from, latest: desired, reason: signatureFailure }
-
-  const d = (deps.restartDaemon ?? cycleDaemon)(env)
-  const settled = await settleDaemon(d, env, deps)
-  return {
-    status: 'updated',
-    from,
-    to: desired,
-    latest: desired,
-    daemon: d.state,
-    healthy: settled.healthy,
-    infra: settled.infra,
-    reason: settled.reason,
-  }
+  })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

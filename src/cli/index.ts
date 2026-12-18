@@ -1936,6 +1936,9 @@ const VERBS: ReadonlyArray<{ sig: string; desc: string }> = [
   },
   { sig: 'remove <peer> [--force]', desc: 'delete a peer\'s registry record (locked writer); refuses a LIVE peer unless --force' },
   { sig: 'rename <old> <new> [--force]', desc: 'rename a peer — moves the cwd folder + claude transcript + atomic registry/profile (personality = folder name); refuses a LIVE peer unless --force. Memory re-key is the provider\'s separate step.' },
+  { sig: 'submit <target> --request-id <uuid> --message-file <path>', desc: 'Durable Telegram admission. See docs/27-submission.md.' },
+  { sig: 'submission <uuid> | --protocol', desc: 'Read an owner receipt or probe submission v1.' },
+  { sig: 'resolve-submission --list | --resume | <uuid> --outcome delivered|cancelled', desc: 'Operator: inspect or resolve a held submission without resending.' },
   {
     sig: 'send <target> (--message <text> | --message-file <f|->) [--from <id>] [--attachment <p>]… [--topic <t>]',
     desc: 'manual IAP send (fallback)',
@@ -2951,6 +2954,12 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         out(JSON.stringify(reply) + '\n')
         return 0
       }
+      case 'resolve-submission':
+      case 'submission': {
+        const { submissionCommand } = await import('./submission.ts')
+        return submissionCommand(env, out, flags, positionals[0], undefined, verb === 'resolve-submission')
+      }
+      case 'submit':
       case 'send': {
         // Message body from EITHER --message <text> OR --message-file <f> (f='-' →
         // stdin). The runtime packages (telegram/notifier) + monitor deliver via
@@ -2971,6 +2980,12 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         for (let i = 0; i < rest.length; i++) {
           if (rest[i] === '--attachment' && rest[i + 1] !== undefined) attachments.push(rest[++i])
           else if (rest[i].startsWith('--attachment=')) attachments.push(rest[i].slice('--attachment='.length))
+        }
+        if (verb === 'submit') {
+          const { submissionCommand } = await import('./submission.ts')
+          return submissionCommand(env, out, flags, typeof flags['request-id'] === 'string' ? flags['request-id'] : undefined,
+            { personality: positionals[0], message, attachments, runtime: typeof flags.runtime === 'string' ? flags.runtime : undefined,
+              topic: typeof flags.topic === 'string' ? flags.topic : undefined })
         }
         const from = typeof flags.from === 'string' ? flags.from : defaultFromIdentity(env)
         const deliveryOrigin = env.IAPEER_NOTIFIER_ORIGIN_FD === '3' && flags.from === undefined
@@ -3129,35 +3144,30 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         // still the source of truth — rollback is the local "undo the last update" while
         // a fixed version is published.
         const { rollbackIapeer, stampBinaryHealthy } = await import('../install/index.ts')
-        const rb = rollbackIapeer(env)
-        if (rb.status === 'failed') {
-          errOut(`rollback failed: ${rb.reason}\n`)
-          return 1
-        }
-        const restart = cycleDaemon(env)
-        const infra = recycleFoundationOwnedInfraJobs(env)
-        const infraNote = infraRecycleNote(infra)
-        const infraFailed = infraRecycleFailed(infra)
-        if (restart.state === 'restarted') {
+        const { previousSupportsQueue, withQueueHandoff } = await import('../update/handoff.ts')
+        const legacy = flags['legacy-offline'] === true
+        if (legacy && (!process.stdin.isTTY || env.PEER_IDENTITY || env.PEER_RUNTIME || env.PEER_PERSONALITY))
+          throw Error('legacy recovery requires a local operator terminal during maintenance')
+        return await withQueueHandoff(env, async mark => {
+          if (!legacy && !previousSupportsQueue(env)) throw Error('previous binary lacks submission v1; pause and reconcile before rollback --legacy-offline')
+          const rb = rollbackIapeer(env)
+          if (rb.status === 'failed') {
+            errOut(`rollback failed: ${rb.reason}\n`)
+            return 1
+          }
+          mark()
+          const restart = cycleDaemon(env)
+          if (restart.state !== 'restarted') throw Error('rollback did not restart daemon; queue paused')
           const h = await waitForDaemonHealthy({ env })
-          // В50 — a restored binary that just proved healthy is known-good: stamp it so
-          // the NEXT install may refresh `.prev` from it (sandbox never reaches here).
-          if (h.healthy) stampBinaryHealthy(env)
-          const msg = h.healthy
-            ? `rolled back to the previous binary; daemon restarted and healthy${infraNote}\n`
-            : `rolled back, but the daemon is NOT healthy after restart (${h.detail})${infraNote}\n`
-          ;(h.healthy && !infraFailed ? out : errOut)(msg)
-          return h.healthy && !infraFailed ? 0 : 1
-        }
-        const msg =
-          `rolled back to the previous binary; ${
-            restart.state === 'not-loaded'
-              ? 'daemon not loaded — previous binary will be used on next start'
-              : `daemon restart ${restart.state}${restart.detail ? ` (${restart.detail})` : ''}`
-          }${infraNote}\n`
-        const failed = restart.state === 'failed' || infraFailed
-        ;(failed ? errOut : out)(msg)
-        return failed ? 1 : 0
+          if (!h.healthy) throw Error('rollback health failed; queue paused')
+          const infra = recycleFoundationOwnedInfraJobs(env)
+          const infraNote = infraRecycleNote(infra)
+          const infraFailed = infraRecycleFailed(infra)
+          stampBinaryHealthy(env)
+          const msg = `rolled back to the previous binary; daemon restarted and healthy${infraNote}\n`
+          ;(infraFailed ? errOut : out)(msg)
+          return infraFailed ? 1 : 0
+        }, { legacy })
       }
       case 'uninstall': {
         // Symmetric foundation removal (namespace-safe; REFUSES on a foreign fleet).

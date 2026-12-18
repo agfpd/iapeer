@@ -85,6 +85,8 @@ The sections are layered: from "install and use" to "understand the architecture
 - [21 — Capability-plugin lifecycle](21-capabilities.md) — declaration and core-owned provision/unprovision joints for per-peer plugin surfaces
 - [22 — Native Codex voice](22-voice.md) — `iapeer voice open|close|status`: `/voice` control of a live codex session, helper-process + rollout receipts, daemon idle close
 
+- [27 — Local queue handoff](27-submission.md) — Telegram submission and shared daemon composer FIFO
+
 ## Status
 
 Provider reliability: [23 — Provider failover](23-failover.md) describes refusal evidence,

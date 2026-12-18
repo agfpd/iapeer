@@ -213,6 +213,8 @@ What the headline states look like on the stream: a peer **waking** is `ev=wake`
 | `interrupt` | interrupt the current turn. **No `runtime` in the body → every live runtime of the peer, in parallel** (response `controlledAll`, partial failures in `failed`); with `runtime` → that endpoint only. An operator `/stop` must send NO runtime | `200` / `502` |
 | `compact` | compact the resumable dialogue (honest failure when none) | `200` + `action:"compacted"` / `502` |
 
+A successful composer enqueue returns a durable `requestId`, not a native receipt. See [handoff](27-submission.md). During maintenance a refusal before dispatch is explicit; a lost HTTP response is not permission to repeat.
+
 `POST /fleet/v1/send` — deliver a message through the same routing path as the `send_to_peer` tool (wake-on-miss, queueing, delivery log — identical semantics):
 
 ```json

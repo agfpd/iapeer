@@ -1486,6 +1486,7 @@ export interface SendToPeerInput {
 }
 
 export interface RouteResult {
+  requestId?: string
   ok: true
   delivered_to: { personality: string; runtime: string }
   woke: boolean
@@ -1613,6 +1614,8 @@ export interface ComposerQueueTryEnqueueArgs {
 }
 
 export interface ComposerQueueRouteDeps {
+  enter?: () => (() => void) | undefined
+  behind?: (personality: string) => boolean
   hasPending?: (identity: string) => boolean
   /** Return null when the live delivery should proceed synchronously; return a
    *  RouteResult when the envelope was accepted by the composer queue. */
@@ -1625,6 +1628,8 @@ export interface ComposerQueueRouteDeps {
 type AgentRuntimeSelection = { runtime?: string; eligible: boolean; guard?: () => boolean }
 
 export interface RouteDeps {
+  /** Owned by the durable FIFO: replay only an unstarted job; never wake a replacement for a pinned job. */
+  submission?: { runtime?: string; sentAt?: string }
   /** MCP-only optional receipt. Never applied to queued or stored envelopes. */
   prepareNotifier?: (role: string, wire: string) => string
   /** Cross-process custody gate for a normal agent endpoint. */
@@ -1798,13 +1803,13 @@ export interface ComposerDeliveryQueueOptions {
   onDelivered?: (caller: ResolvedCaller) => void
 }
 
-function composerQueuePollMs(env: NodeJS.ProcessEnv | undefined): number {
+export function composerQueuePollMs(env: NodeJS.ProcessEnv | undefined): number {
   const raw = env?.IAPEER_COMPOSER_QUEUE_POLL_MS
   const n = raw === undefined ? NaN : Number(raw)
   return Number.isFinite(n) && n > 0 ? n : 500
 }
 
-function composerQueueForceTimeoutMs(env: NodeJS.ProcessEnv | undefined): number {
+export function composerQueueForceTimeoutMs(env: NodeJS.ProcessEnv | undefined): number {
   const raw = env?.IAPEER_COMPOSER_QUEUE_TIMEOUT_MS
   const n = raw === undefined ? NaN : Number(raw)
   return Number.isFinite(n) && n >= 0 ? n : 120_000
@@ -1819,19 +1824,19 @@ function delay(ms: number): Promise<void> {
 /** Enqueue gate. Hold ONLY when a HUMAN is attached (supervisor client) AND the composer model is
  *  occupied — the anti-bug: with no operator attached the composer text is the AI's own output, never
  *  held. No pane-log dir / unreadable model → don't hold (deliver, never stall). */
-async function shouldQueueForComposer(target: DeliveryTarget, logDir: string | undefined): Promise<boolean> {
-  if (!isSupportedLocalRuntime(target.runtime) || !hasAttachedSupervisorClient(target.address)) return false
+export async function shouldQueueForComposer(target: DeliveryTarget, logDir: string | undefined, env = process.env): Promise<boolean> {
+  if (!isSupportedLocalRuntime(target.runtime) || !hasAttachedSupervisorClient(target.address, env)) return false
   // A structural runtime never shares the human's composer (delivery bypasses the pty) → never hold.
   if (getAdapter(target.runtime).deliveryConfirm === 'structural') return false
   if (!logDir) return false // no pane-log dir → cannot read occupancy → don't hold (deliver, never stall)
-  return paneLogComposerOccupied(`${logDir}/${target.address}.log`, hostGeometry(target.address).cols, hostGeometry(target.address).rows, target.runtime)
+  return paneLogComposerOccupied(`${logDir}/${target.address}.log`, hostGeometry(target.address, env).cols, hostGeometry(target.address, env).rows, target.runtime)
 }
 
 /** Drain re-check (no attached-client prereq — once queued, abandoned input waits until cleared/ceiling).
  *  Pane-log model occupancy. */
-async function composerStillBusy(target: DeliveryTarget, logDir: string | undefined): Promise<boolean> {
+export async function composerStillBusy(target: DeliveryTarget, logDir: string | undefined, env = process.env): Promise<boolean> {
   if (!logDir) return false
-  return paneLogComposerOccupied(`${logDir}/${target.address}.log`, hostGeometry(target.address).cols, hostGeometry(target.address).rows, target.runtime)
+  return paneLogComposerOccupied(`${logDir}/${target.address}.log`, hostGeometry(target.address, env).cols, hostGeometry(target.address, env).rows, target.runtime)
 }
 
 /** Session-replacement token: the supervisor daemon pid. */
@@ -2026,7 +2031,7 @@ function truncateTopic(raw: string | undefined): string | undefined {
   return raw.slice(0, MAX_TOPIC_LEN)
 }
 
-function validateAttachments(value: readonly string[] = []): Result<string[]> {
+export function validateAttachments(value: readonly string[] = []): Result<string[]> {
   if (value.length > MAX_ATTACHMENTS) return err(`attachments exceeds ${MAX_ATTACHMENTS} item limit`)
   const out: string[] = []
   for (const item of value) {
@@ -2099,7 +2104,7 @@ export async function routeSend(
   input: SendToPeerInput,
   deps: RouteDeps = {},
 ): Promise<Result<RouteResult>> {
-  if (caller.intelligence === 'natural') noteNatural(join(resolveGlobalRoot(deps.env ?? process.env),
+  if (!deps.submission && caller.intelligence === 'natural') noteNatural(join(resolveGlobalRoot(deps.env ?? process.env),
     STATE_DIR, 'iapeer', 'assessment-v1'), input.personality)
   const result = await routeSendInner(caller, input, deps)
   // Origin-guard stamps — AFTER an ok outcome only (a failed send answered nothing and
@@ -2227,7 +2232,7 @@ async function routeSendInner(
   // `ts` attribute (recipient side) AND is returned as the result's `ts` (sender
   // side) — the two correspond literally, which is what makes async-desync
   // visible (the recipient can tell how old the message it is reading is).
-  const sentAt = formatSentAt(new Date())
+  const sentAt = deps.submission?.sentAt ?? formatSentAt(new Date())
   const failoverTaskId = failoverEligible ? deps.failoverTaskId ?? randomUUID() : undefined
   // Built once — it is both the live-delivery payload and, on a miss, the wake
   // first-message (the woken session receives it as its boot task). This is the
@@ -2273,6 +2278,8 @@ async function routeSendInner(
   async function deliverRouted(peer: PeerRecord): Promise<Result<RouteResult>> {
     const nativeWindowStartMs = Date.now()
     const target = resolvePeerDeliveryTarget(personality, runtime, peer, env)
+    if (deps.submission?.runtime && (!target.ok || target.value.runtime !== deps.submission.runtime))
+      return err('queued hosting changed')
     if (target.ok) {
       if (target.value.address === caller.address) return err('cannot send to self')
       // Telegram sender policy — RESOLVED channel (defence in depth: the resolved
@@ -2311,6 +2318,8 @@ async function routeSendInner(
       })
     }
 
+    // A cold wake must not overtake an earlier accepted submission.
+    if (deps.composerQueue?.behind?.(personality)) return err('earlier submission pending; message NOT accepted')
     // MISS — peer offline.
     if (validateSelection && !validateSelection()) return staleSelection()
     if (!deps.wake) return target // Ф1: explicit offline, no wake

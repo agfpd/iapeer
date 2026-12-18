@@ -1,5 +1,6 @@
 import { projectNotifier } from './notifierProjection.ts'
 import { sweepInline } from './notifierInline.ts'
+import { submissions } from './submissions.ts'
 import { assessmentPass } from './assessment.ts'
 // Production daemon main — THE composition point. The library `startDaemon`
 // (daemon/index.ts) is transport-only (route / deliver / liveness) and takes the
@@ -61,15 +62,12 @@ import { resolveCallerIdentity, systemCaller } from '../identity/index.ts'
 import type { ResolvedCaller } from '../identity/index.ts'
 import { findPeer, readPeersIndex } from '../registry/index.ts'
 import {
-  createComposerDeliveryQueue,
   deliveryCompleted,
   deliveryLanded,
   deliveryProcessed,
   routeSend,
   type InflightNote,
   type RouteDeps,
-  type ComposerQueueRouteDeps,
-  type ComposerQueuedDelivery,
   type EphemeralRouteDeps,
   type WakeFn,
   type WakeOutcome,
@@ -269,34 +267,18 @@ export function makeEphemeralRouteDeps(
   }
 }
 
-function queuedFailureMessage(job: ComposerQueuedDelivery, reason: string): string {
-  const topic = job.topic ? ` topic="${job.topic}"` : ''
-  return (
-    `delivery failed: queued message to ${job.target.personality} (${job.target.runtime})${topic} was not delivered.\n` +
-    `reason: ${reason}\n` +
-    'The original send was accepted as queued because a human operator was typing in the target composer; retry if still needed.'
-  )
-}
-
-/**
- * Busy-human-composer queue composition. This is deliberately daemon-owned and
- * in-memory: it exists only to bridge a short operator-editing window. Because a
- * queued ack is not a delivery fact, the queue has two extra responsibilities:
- *   1) after actual drain success, run the same post-delivery hooks as the
- *      synchronous path (topic marker + ephemeral caller arm);
- *   2) before daemon shutdown/restart, fail every pending queued envelope back
- *      to its sender, so `queued` never becomes silent loss.
- */
 // ─────────────────────────────────────────────────────────────────────────────
 // OC07 — durable inbound across a session death (lifecycle/inflight.ts)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** The transport hook → the inflight ledger. Best-effort by contract (transport swallows throws). */
-export function makeNoteInflight(cfg: LifecycleConfig): (note: InflightNote) => void {
+export function makeNoteInflight(cfg: LifecycleConfig, submission = false): (note: InflightNote) => void {
   return note => {
     const entry = { ...note, id: randomBytes(6).toString('hex'), ts: Date.now() }
-    recordInflight(cfg.stateDir, entry)
-    recordFailoverTask(cfg, note)
+    // Submission custody forbids orphan replay. Keep failover for a
+    // verified provider refusal, not for an uncertain native receipt.
+    recordInflight(cfg.stateDir, submission ? { ...entry, neverReplay: true } : entry)
+    if (!submission || (!note.unconfirmed && !note.pendingDeliveryId)) recordFailoverTask(cfg, note)
     noteWorkOrigin(cfg, entry)
   }
 }
@@ -486,73 +468,6 @@ export async function processInflight(
   }
 }
 
-export function makeComposerQueueRouteDeps(cfg: LifecycleConfig, env: NodeJS.ProcessEnv): ComposerQueueRouteDeps {
-  const noteLiveTopic = makeNoteLiveTopic(cfg, env)
-  const onDelivered = makeArmEphemeralOnDelivered(cfg)
-  // NB: no `wake` here — the composer-queue failure outlet (notifyFailed) deliberately does NOT wake an
-  // offline sender (В30); it fires on failAll during shutdown/update.
-  const ephemeral = makeEphemeralRouteDeps(cfg, env)
-
-  return createComposerDeliveryQueue({
-    env,
-    // Spawn-flip Ф0b-3 slice 3c: the HOSTED occupancy default reads <logDir>/<identity>.log — the SAME
-    // dir the wake→launch path writes warm-peer pane-logs to (cfg.logDir), shared with the ready-gate
-    // flip + the shadow observer. tmux targets ignore it.
-    logDir: cfg.logDir,
-    noteLiveTopic,
-    noteDelivered: identity => setLastDelivered(cfg, identity),
-    noteInflight: makeNoteInflight(cfg),
-    onDelivered,
-    noteOutcome: (job, error) => {
-      const fields = deliveryOriginFields(job.inflight?.deliveryOrigin)
-      if (!fields.origin && !error) return
-      appendDeliveryEvent(cfg.eventLogDir, { ev: 'composer-delivery', caller: job.caller.address,
-        to: job.target.personality, rt: job.target.runtime, topic: job.topic,
-        ok: String(error === undefined), err: error?.slice(0, 300), ...fields })
-    },
-    notifyFailed: async (job, reason) => {
-      if (job.inflight?.deliveryOrigin || diagnosticBlocked(cfg,job.caller.personality,job.inflight?.acceptedAtMs ?? Date.now(),env)) return
-      // The core's system identity — exists on every install and is never a peer, so there is no
-      // missing-sender case and no self-send to guard (it used to be the peer named `iapeer`).
-      const sender = systemCaller()
-      const result = await routeSend(
-        sender,
-        {
-          personality: job.caller.personality,
-          runtime: job.caller.runtime,
-          message: queuedFailureMessage(job, reason),
-          topic: job.topic ?? 'delivery-failed',
-        },
-        // Do not pass composerQueue here: this path is the queue's failure outlet
-        // (including SIGTERM/update). Recursively queueing a failure notification
-        // could turn shutdown re-fail into another queued item.
-        // В30 — NO wake dep either: this outlet fires on failAll (SIGTERM/update). Waking an offline
-        // sender to notify it takes 30-60s (ready-gate), blowing past launchd's ExitTimeOut → SIGKILL
-        // drops the remaining notifications (the very silent loss failAll exists to prevent) and stalls
-        // the restart. An ephemeral sender still gets a DURABLE-queued notification (ephemeral dep); a
-        // non-ephemeral offline sender degrades to a delivery.log record (best-effort) — never a wake.
-        { env, ephemeral, noteLiveTopic, coreNotice: true },
-      )
-      appendDeliveryEvent(cfg.eventLogDir, {
-        ev: 'composer-queue-failed-notify',
-        target: job.target.address,
-        reason: reason.slice(0, 300),
-        caller: sender.address,
-        to: job.caller.personality,
-        rt: job.caller.runtime,
-        ok: String(result.ok),
-        via: result.ok ? `${result.value.delivered_to.runtime}-${result.value.delivered_to.personality}` : undefined,
-        woke: result.ok ? String(result.value.woke) : undefined,
-        queued: result.ok && result.value.queued ? 'true' : undefined,
-        qkind: result.ok ? result.value.queuedBy : undefined,
-        qd: result.ok ? result.value.queueDepth : undefined,
-        topic: job.topic ?? 'delivery-failed',
-        err: result.ok ? undefined : result.error.message,
-      })
-    },
-  })
-}
-
 export interface ConfiguredDaemonOptions {
   /** TCP loopback port (default DEFAULT_DAEMON_PORT). */
   port?: number
@@ -594,9 +509,22 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
   const noteLiveTopic = makeNoteLiveTopic(cfg, env)
   const armEphemeralOnDelivered = makeArmEphemeralOnDelivered(cfg)
   const ephemeral = makeEphemeralRouteDeps(cfg, env)
-  const composerQueue = makeComposerQueueRouteDeps(cfg, env)
   const continuityGate = makeContinuityGate(cfg, env)
   const noteInflight = makeNoteInflight(cfg)
+  const fifo = submissions(cfg, env, {
+    continuityGate, wake: makeWakeFn(cfg, env), noteLiveTopic,
+    noteInflight: makeNoteInflight(cfg, true),
+    noteDelivered: identity => setLastDelivered(cfg, identity), selectAgentRuntime: makeInboundRuntimeSelector(cfg, env),
+  }, armEphemeralOnDelivered, async (caller, target, id) => {
+    // Never call this a failure or invite a repeat. Don't wake the sender
+    // or enqueue this notice back onto the blocked lane.
+    const r = await routeSend(systemCaller(), {
+      personality: caller.personality, runtime: caller.runtime, topic: 'delivery-review',
+      message: `Queued input to ${target} requires review (${id}). Do not resend; check native acceptance first.`,
+    }, { env, coreNotice: true, noteLiveTopic })
+    appendDeliveryEvent(cfg.eventLogDir, { ev: 'submission-review-notice', requestId: id, ok: String(r.ok) })
+  })
+  const composerQueue = fifo.queue
   const stopCapabilityReloads = startCapabilityReloads(cfg, env)
   // Notice board (docs/19) — ONE instance shared by the mute-watch (raises) and the
   // fleet handler (serves /notices + the snapshot field). Constructed HERE, at the
@@ -763,8 +691,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
     // OC07 — confirmed delivery to an agent endpoint → inflight ledger (redelivered if its session dies first).
     noteInflight,
     selectAgentRuntime: makeInboundRuntimeSelector(cfg, env),
-    // Busy-human-composer queue: fast queued ack, async drain, fail all pending
-    // on daemon close/update so a queued envelope is never silently lost.
+    // Same persistent FIFO as local submit; unstarted work survives close.
     composerQueue,
     // H4 launchd-revive delivery retry (see RouteDeps.isLaunchdManaged): a MISS on a
     // launchd-managed target (the daemon can't wake it, but KeepAlive revives it) → retry-
@@ -789,6 +716,8 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
         // listener stays responsive), which lets the 60 s timer fire mid-pass. An overlapping pass
         // would race the same durable custody; the next timer tick simply runs the next pass.
         if (superviseTickRunning) return
+        const leave = composerQueue.enter?.()
+        if (!leave) return
         superviseTickRunning = true
         try {
         expireAccountLimits(cfg, env)
@@ -830,7 +759,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
           noteInflight,
           isLaunchdManaged: (personality: string) => isLaunchdManaged(personality, env),
         }, { justReaped: new Set(outcomes.filter(o => o.action.startsWith('reaped')).map(o => o.identity)) })
-        } finally { superviseTickRunning = false }
+        } finally { superviseTickRunning = false; leave() }
       },
       // Surface a supervise-tick throw that the daemon timer would otherwise SWALLOW (the class that
       // hid a stuck reaper for hours): record ev=supervise-error in lifecycle.log, flattened to one
@@ -857,10 +786,11 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
   // The mute-watch timer is OURS, not startDaemon's — so its teardown must hang off the
   // handle we return, or a closed daemon would leave a live timer sweeping the disk (and
   // every test that starts a daemon would hang on exit).
+  const stopSubmissions = fifo.start()
   const projectionTimer=setInterval(refreshNotices,5000)
   void sweepInline(env)
   const inlineTimer = setInterval(() => void sweepInline(env), 3600000)
-  return { ...handle, close: async () => { clearInterval(inlineTimer); clearInterval(projectionTimer); stopCapabilityReloads(); stopBootModalWatch(); stopMuteWatch(); stopGoalWatch(); stopVoiceSweep(); stopTurnWatch(); stopProfileSync(); await handle.close() } }
+  return { ...handle, close: async () => { clearInterval(inlineTimer); clearInterval(projectionTimer); stopCapabilityReloads(); stopBootModalWatch(); stopMuteWatch(); stopGoalWatch(); stopVoiceSweep(); stopTurnWatch(); stopProfileSync(); await handle.close(); await stopSubmissions() } }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1051,12 +981,7 @@ if (import.meta.main) {
     }
     process.on('SIGTERM', shutdown)
     process.on('SIGINT', shutdown)
-    // В5 — a NON-signal crash (an unhandledRejection, or any uncaught error) would otherwise kill the
-    // daemon WITHOUT running handle.close() → failAll, so in-memory composer-queued messages (the sender
-    // already got queued:true) would vanish SILENTLY — the forbidden loss class. Run failAll on these
-    // paths too so senders are notified, then exit(1) so launchd KeepAlive respawns a clean daemon. A
-    // bounded timeout guarantees the exit even if close() hangs. (Hard SIGKILL/OOM cannot be caught — a
-    // durable on-disk composer queue would be needed for that, a deliberate follow-up.)
+    // Bound crash teardown. A dead worker’s unfinished claims require review.
     let crashing = false
     const crashExit = (kind: string) => (errObj: unknown) => {
       if (crashing) return

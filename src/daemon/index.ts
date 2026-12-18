@@ -248,6 +248,14 @@ export async function callTool(
   args: Record<string, unknown>,
   deps: CallToolDeps = {},
 ): Promise<ToolResult> {
+  const enter = deps.composerQueue?.enter
+  const leave = enter?.()
+  if (enter && !leave) return errResult('maintenance: message NOT accepted')
+  try { return await dispatchTool(caller, name, args, deps) }
+  finally { leave?.() }
+}
+
+async function dispatchTool(caller: ResolvedCaller, name: string, args: Record<string, unknown>, deps: CallToolDeps): Promise<ToolResult> {
   if (name === 'send_to_peer') {
     const input: SendToPeerInput = {
       personality: typeof args.personality === 'string' ? args.personality : '',
@@ -287,6 +295,7 @@ export async function callTool(
       // M3 queue observability: a queued accept is marked and carries the queue
       // depth at accept time — a stuck queue is visible.
       queued: sent.ok && sent.value.queued ? 'true' : undefined,
+      requestId: sent.ok ? sent.value.requestId : undefined,
       qkind: sent.ok ? sent.value.queuedBy : undefined,
       acceptance: sent.ok ? sent.value.acceptance : undefined,
       deliveryId: sent.ok ? sent.value.deliveryId : undefined,
