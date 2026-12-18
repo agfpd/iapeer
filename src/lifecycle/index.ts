@@ -1562,6 +1562,8 @@ export function killSession(_sock: string, identity: string, env: NodeJS.Process
 // so no reap can bypass H4. Called by the daemon's supervise timer AND at the
 // start of every wakeOrSpawn (heal strays before launching).
 
+export const OPERATOR_HALT_REASON = 'live session carried .stopped — operator halt enforced (stop-vs-wake race)'
+
 export interface SuperviseOutcome {
   identity: string
   action: 'reaped-idle' | 'reaped-gone' | 'reaped-ephemeral' | 'skipped-launchd' | 'skipped-stopped' | 'alive' | 'needs-eager-fresh' | 'skipped-error'
@@ -1701,7 +1703,7 @@ function superviseOnePeer(s: SessionState, ctx: SuperviseCtx): SuperviseOutcome 
     clearEphemeralArmed(cfg, s.identity)
     removeSessionState(cfg, s.identity)
     trace({ identity: s.identity, action: 'reaped-idle', reason: 'alive-but-stopped', outcome: 'operator-halt-enforced' })
-    return { identity: s.identity, action: 'reaped-idle', reason: 'live session carried .stopped — operator halt enforced (stop-vs-wake race)' }
+    return { identity: s.identity, action: 'reaped-idle', reason: OPERATOR_HALT_REASON }
   }
   if (readContinuity(cfg, s.identity)?.phase === 'closing') return { identity: s.identity, action: 'alive', reason: 'continuity retirement in progress' }
   // NEVER-READY (incident 18.10): a process that never reached its runtime's ready surface well past

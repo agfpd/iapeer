@@ -9,6 +9,8 @@ import { join } from 'node:path'
 export const continuityRetirementPath = (runDir: string, identity: string) => join(runDir, `${identity}.continuity-retired`)
 
 export interface ReloadReply {
+  diagnostic?: import('./assessmentReason.ts').FenceCode
+  metricDiagnostic?: import('./assessmentReason.ts').MetricCode
   terminalMs?: number
   userMs?: number
   messageID?: string

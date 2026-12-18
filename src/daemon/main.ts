@@ -740,8 +740,9 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
       } catch { /* best-effort */ }
     },
   })
-  const pending = (identity: string) => !!composerQueue.hasPending?.(identity) ||
-    broker.list().some(item => `${item.runtime}-${item.personality}` === identity)
+  const pendingReason = (identity: string) => composerQueue.hasPending?.(identity) ? 'composer' as const :
+    broker.list().some(item => `${item.runtime}-${item.personality}` === identity) ? 'approval' as const : false
+  const pending = (identity: string) => !!pendingReason(identity)
   const handle = await startDaemon({
     continuityGate,
     selfFresh: continuityHandler(cfg, env, pending),
@@ -796,7 +797,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
           noteDelivered: identity => setLastDelivered(cfg, identity) }, board)
         await processAcceptance({ suppress:(peer,since)=>diagnosticBlocked(cfg,peer,since,env), runDir: cfg.supervisorRunDir ?? join(cfg.stateDir, '..', 'supervisor'), logDir: cfg.eventLogDir, env, board,
           routeDeps: { env, continuityGate, wake: makeWakeFn(cfg, env), noteInflight } })
-        const outcomes = await assessmentPass(cfg, env, pending)
+        const outcomes = await assessmentPass(cfg, env, pendingReason)
         await processEagerRelaunches(cfg, outcomes, { env })
         // Orphaned-eager fallback: a .new-eager whose session died WITHOUT a .session
         // on disk is invisible to superviseTick — relaunch it fresh here (H4-guarded;

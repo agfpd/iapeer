@@ -606,7 +606,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
       const reply = (r: ReloadReply) => s.write(frame(FRAME_RELOAD, JSON.stringify(r)))
       const op = payload.toString()
       if (op === 'acquire' || op === 'acquire-assessment' || op === 'acquire-self-fresh' || op === 'acquire-self-fresh-message') {
-        if (fence || clients.size !== 1) { reply({ ok: false, pending: true, error: 'input/attach is active; waiting for an unattached turn boundary' }); return }
+        if (fence || clients.size !== 1) { reply({ ok: false, pending: true, diagnostic: fence ? 'fence-held' : 'client-count', error: 'input/attach is active; waiting for an unattached turn boundary' }); return }
         const lease: Fence = { owner: s as object, token: `${process.pid}:${++fenceSeq}`, until: Date.now() + 4000 }
         fence = lease
         lease.assessment = op === 'acquire-assessment'
@@ -651,7 +651,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
         const evaluate = async (): Promise<ReloadReply> => {
           if (runtime === 'opencode' && structuralDir) {
             if (lease.assessment && (inputSeq !== 0 || !env.IAPEER_OPENCODE_LAUNCH_ID))
-              return { ok:false, error:'unattributed OpenCode input' }
+              return { ok:false, diagnostic: inputSeq !== 0 ? 'opencode-input' : 'opencode-launch', error:'unattributed OpenCode input' }
             const r = await opencodeControl(join(structuralDir, 'control.sock'), lease.assessment
               ? { op: 'prepareContinuity', token: lease.token, launchID: env.IAPEER_OPENCODE_LAUNCH_ID!, notBefore: lastInputAt }
               : { op: 'prepareReload', token: lease.token, notBefore: lastInputAt }, 1000)

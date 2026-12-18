@@ -6,17 +6,19 @@ import { spawnSync } from 'node:child_process'
 import { transcriptSlug } from '../launch/adapters/claude.ts'
 import { readSessionSlices } from '../daemon/sessionfiles.ts'
 import { readFirstLine } from '../launch/adapters/transcriptTail.ts'
+import type { FenceCode, MetricCode } from './assessmentReason.ts'
 import type { ReloadReply } from './reload.ts'
 const canonical = (p: string): string => { try { return realpathSync(p) } catch { return p } }
 
-export function claudeNativeSession(childPid: number, cwd: string, env: NodeJS.ProcessEnv) {
+export function claudeNativeSession(childPid: number, cwd: string, env: NodeJS.ProcessEnv, report?: (code: FenceCode) => undefined) {
   try {
     const base = env.CLAUDE_CONFIG_DIR || join(env.HOME!, '.claude')
     const native = JSON.parse(readFileSync(join(base, 'sessions', `${childPid}.json`), 'utf8'))
-    if (native.pid !== childPid || typeof native.cwd !== 'string' || canonical(native.cwd) !== canonical(cwd) ||
-        typeof native.sessionId !== 'string' || !/^[a-zA-Z0-9-]+$/.test(native.sessionId)) return
+    if (native.pid !== childPid) return report?.('claude-pid')
+    if (typeof native.cwd !== 'string' || canonical(native.cwd) !== canonical(cwd)) return report?.('claude-cwd')
+    if (typeof native.sessionId !== 'string' || !/^[a-zA-Z0-9-]+$/.test(native.sessionId)) return report?.('claude-id')
     return { native, file: join(base, 'projects', transcriptSlug(cwd), `${native.sessionId}.jsonl`) }
-  } catch { return undefined }
+  } catch { return report?.('claude-session-read') }
 }
 
 export function strictClaudeIdle(text: string): { idle: boolean; at: number; userAt: number } {
@@ -56,32 +58,44 @@ export function strictCodexIdle(text: string): { idle: boolean; at: number; user
 
 export function nativeIdle(args: { runtime: string; childPid: number; cwd: string; env: NodeJS.ProcessEnv; lastInputAt: number }): ReloadReply {
   const { runtime, childPid, cwd, env, lastInputAt } = args
-  const pending = (error: string): ReloadReply => ({ ok: false, pending: true, error })
+  let diagnostic: FenceCode | undefined
+  const report = (code: FenceCode): undefined => { diagnostic = code }
+  const pending = (error: string): ReloadReply => ({ ok: false, pending: true, error, diagnostic })
+  function turnBlocked(slice: unknown, turn: ReturnType<typeof strictCodexIdle>) {
+    if (!turn.idle) diagnostic = !slice ? 'tail-unavailable' : !turn.at ? 'turn-missing' : 'turn-not-terminal'
+    else if (turn.at < lastInputAt) diagnostic = 'terminal-before-input'
+    else if (turn.userAt < lastInputAt) diagnostic = 'user-before-input'
+    else return false
+    return true
+  }
   try {
     if (runtime === 'claude') {
-      const session = claudeNativeSession(childPid, cwd, env)
+      const session = claudeNativeSession(childPid, cwd, env, report)
       if (!session) return pending('native session identity is unknown')
       const { native: s, file } = session
-      if (s.status !== 'idle' || !(s.statusUpdatedAt >= lastInputAt)) return pending('native Claude session is busy or has unrecorded input')
+      if (s.status !== 'idle' || !(s.statusUpdatedAt >= lastInputAt)) {
+        report(s.status !== 'idle' ? 'claude-status' : 'claude-status-stale')
+        return pending('native Claude session is busy or has unrecorded input')
+      }
       const slice = readSessionSlices(file, 1024 * 1024)
       const turn = strictClaudeIdle(slice?.tail ?? '')
-      if (!turn.idle || turn.at < lastInputAt || turn.userAt < lastInputAt) return pending('waiting for an explicit terminal Claude turn and consumed input')
+      if (turnBlocked(slice, turn)) return pending('waiting for an explicit terminal Claude turn and consumed input')
       return { ok: true, resumeRef: s.sessionId, nativeFile: file, terminalMs: turn.at, userMs: turn.userAt, ...nativeMetrics(runtime, file) }
     }
     if (runtime === 'codex') {
-      const session = codexNativeSession(childPid, cwd, env)
+      const session = codexNativeSession(childPid, cwd, env, report)
       if (!session) return pending('current Codex rollout is not uniquely identifiable')
       const { file, meta } = session
       const slice = readSessionSlices(file, 1024 * 1024)
       const turn = strictCodexIdle(slice?.tail ?? '')
-      if (!turn.idle || turn.at < lastInputAt || turn.userAt < lastInputAt) return pending('native Codex turn is busy or has unrecorded input')
+      if (turnBlocked(slice, turn)) return pending('native Codex turn is busy or has unrecorded input')
       return { ok: true, resumeRef: meta.payload.id, nativeFile: file, terminalMs: turn.at, userMs: turn.userAt, ...nativeMetrics(runtime, file) }
     }
     return pending(`no native idle gate for ${runtime}`)
   } catch { return pending('native idle evidence is unavailable') }
 }
 
-export function codexNativeSession(childPid: number, cwd: string, env: NodeJS.ProcessEnv) {
+export function codexNativeSession(childPid: number, cwd: string, env: NodeJS.ProcessEnv, report?: (code: FenceCode) => undefined) {
   try {
     const base = canonical(env.CODEX_HOME || join(env.HOME!, '.codex'))
     // The runtime holds its own rollout open. Neither APFS iteration order nor mtime identifies
@@ -89,37 +103,52 @@ export function codexNativeSession(childPid: number, cwd: string, env: NodeJS.Pr
     const r = spawnSync('/usr/sbin/lsof', ['-Fn', '-a', '-p', String(childPid)], { encoding: 'utf8', timeout: 1000 })
     // A failed or interrupted lsof can leave one plausible rollout in a
     // partial listing. Warnings can also indicate incomplete enumeration.
-    if (r.status !== 0 || r.signal || r.error || r.stderr?.trim() || !r.stdout?.endsWith('\n')) return
+    if (r.error) return report?.('codex-lsof-error')
+    if (r.signal) return report?.('codex-lsof-signal')
+    if (r.status !== 0) return report?.('codex-lsof-status')
+    if (r.stderr?.trim()) return report?.('codex-lsof-warning')
+    if (!r.stdout?.endsWith('\n')) return report?.('codex-lsof-partial')
     const files = [...new Set(r.stdout.split('\n').filter(l => l.startsWith(`n${join(base, 'sessions')}/`) && l.endsWith('.jsonl')).map(l => l.slice(1)))]
-    if (files.length !== 1) return
-    const meta = JSON.parse(readFirstLine(files[0]!) ?? '{}')
-    if (meta.type !== 'session_meta' || typeof meta.payload?.cwd !== 'string' || canonical(meta.payload.cwd) !== canonical(cwd) || typeof meta.payload?.id !== 'string') return
+    if (files.length !== 1) return report?.(files.length ? 'codex-multiple-rollouts' : 'codex-no-rollout')
+    let meta
+    try { meta = JSON.parse(readFirstLine(files[0]!) ?? '{}') }
+    catch { return report?.('codex-meta-read') }
+    if (meta?.type !== 'session_meta') return report?.('codex-meta-type')
+    if (typeof meta.payload?.cwd !== 'string' || canonical(meta.payload.cwd) !== canonical(cwd)) return report?.('codex-meta-cwd')
+    if (typeof meta.payload?.id !== 'string') return report?.('codex-meta-id')
     return { file: files[0]!, meta }
-  } catch { return undefined }
+  } catch { return report?.('codex-enumeration') }
 }
 
 // Per-call native footprint, never the cumulative billing counter. An unreadable
 // snapshot or compaction invalidates an older sample rather than guessing.
 export function contextSample(runtime: string, tail: string): number | undefined {
+  const result = usage(runtime, tail)
+  return typeof result === 'number' ? result : undefined
+}
+
+function usage(runtime: string, tail: string): number | MetricCode {
   for (const line of tail.split('\n').reverse()) {
     if (!line.trim()) continue
     try {
       const row = JSON.parse(line)
       if (runtime === 'codex') {
-        if (row.type === 'compacted' || ['context_compacted','user_message','task_started','turn_aborted'].includes(row.payload?.type)) return
+        if (row.type === 'compacted' || row.payload?.type === 'context_compacted') return 'usage-compacted'
+        if (['user_message','task_started','turn_aborted'].includes(row.payload?.type)) return 'usage-invalidated'
         if (row.type !== 'event_msg' || row.payload?.type !== 'token_count') continue
         const n = row.payload.info?.last_token_usage?.total_tokens
-        return Number.isSafeInteger(n) && n > 0 ? n : undefined
+        return Number.isSafeInteger(n) && n > 0 ? n : 'usage-invalid'
       }
       if (row.isSidechain) continue
-      if (row.subtype === 'compact_boundary' || row.isCompactSummary) return
+      if (row.subtype === 'compact_boundary' || row.isCompactSummary) return 'usage-compacted'
       if (row.type !== 'assistant') continue
       const u = row.message?.usage
       const parts = [u?.input_tokens, u?.cache_read_input_tokens ?? 0, u?.cache_creation_input_tokens ?? 0, u?.output_tokens]
-      if (!parts.every(n => Number.isSafeInteger(n) && n >= 0)) return
-      return parts.reduce((a,b) => a+b, 0) || undefined
-    } catch { return }
+      if (!parts.every(n => Number.isSafeInteger(n) && n >= 0)) return 'usage-invalid'
+      return parts.reduce((a,b) => a+b, 0) || 'usage-invalid'
+    } catch { return 'usage-malformed' }
   }
+  return 'usage-missing'
 }
 
 export function nativeMetrics(runtime: string, file?: string) {
@@ -127,7 +156,9 @@ export function nativeMetrics(runtime: string, file?: string) {
   try {
     const head = JSON.parse(readFirstLine(file) ?? '{}')
     const start = Date.parse(head.payload?.timestamp ?? head.timestamp)
+    const slice = readSessionSlices(file, 1024 * 1024)
+    const value = slice ? usage(runtime, slice.tail) : 'usage-tail-unavailable' as const
     return { sessionStartedMs: Number.isFinite(start) ? start : undefined,
-      contextTokens: contextSample(runtime, readSessionSlices(file, 1024 * 1024)?.tail ?? '') }
+      ...(typeof value === 'number' ? { contextTokens: value } : { metricDiagnostic: value }) }
   } catch { return {} }
 }

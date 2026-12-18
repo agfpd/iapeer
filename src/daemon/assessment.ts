@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { findPeer, readPeersIndex } from '../registry/index.ts'
 import { parseSessionName } from '../core/socket.ts'
 import { hostSessionAlive, hostSessionReady, hostSessionToken } from '../launch/ptyHost.ts'
+import { fenceReason, metricReason } from '../supervisor/assessmentReason.ts'
 import { fenceHost, type ReloadReply } from '../supervisor/reload.ts'
 import { listAcceptance } from '../launch/acceptanceStore.ts'
 import { deliveryCompleted, deliveryProcessed } from '../transport/index.ts'
@@ -15,6 +16,7 @@ import { readContinuity } from '../lifecycle/continuityStore.ts'
 import { readInflight } from '../lifecycle/inflight.ts'
 import { appendLifecycleEvent } from '../lifecycle/eventlog.ts'
 import {
+  OPERATOR_HALT_REASON,
   isLaunchdManaged,
   isEphemeralPeer,
   isStopped,
@@ -54,7 +56,7 @@ import {
 } from '../lifecycle/assessment.ts'
 
 type Env = NodeJS.ProcessEnv
-type Pending = (identity: string) => boolean
+type Pending = (identity: string) => boolean | 'composer' | 'approval'
 type Lease = Awaited<ReturnType<typeof fenceHost>>
 const token = (cfg: LifecycleConfig, env: Env, id: string) => hostSessionToken(id, env, cfg.supervisorRunDir)
 const key = (id: string) => 'active/' + id
@@ -95,68 +97,62 @@ function finish(cfg: LifecycleConfig, env: Env, a: Active, status: Decision['sta
   log(cfg, env, a, status)
 }
 
-function available(cfg: LifecycleConfig, env: Env, s: SessionState, pending: Pending) {
+// Evaluate each gate once, in routing order. Never reconstruct a reason
+// after the host has died or the queue has changed.
+function unavailable(cfg: LifecycleConfig, env: Env, s: SessionState, pending: Pending) {
   const addr = parseSessionName(s.identity)
-  if (
-    !addr ||
-    addr.personality !== s.personality ||
-    addr.runtime !== s.runtime ||
-    !['codex', 'claude', 'opencode'].includes(s.runtime) ||
-    isLaunchdManaged(s.personality, env)
-  )
-    return false
+  if (!addr) return 'invalid-address'
+  if (addr.personality !== s.personality) return 'personality-mismatch'
+  if (addr.runtime !== s.runtime) return 'runtime-mismatch'
+  if (!['codex', 'claude', 'opencode'].includes(s.runtime)) return 'unsupported-runtime'
+  if (isLaunchdManaged(s.personality, env)) return 'launchd'
   const index = readPeersIndex({ env })
   const peer = findPeer(index, s.personality)
-  if (
-    !peer ||
-    !readPeerProfile(s.cwd) ||
-    peer.intelligence !== 'artificial' ||
-    !peer.runtimes.includes(s.runtime) ||
-    peer.cwd !== s.cwd ||
-    isEphemeralPeer(s.cwd) ||
-    isStopped(cfg, s.identity) ||
-    hasNewEager(cfg, s.identity) ||
-    hasFreshNext(cfg, s.identity) ||
-    hasFailoverFresh(cfg, s.identity) ||
-    readLimitPark(cfg, s.identity) ||
-    accountLimitActive(cfg, s.cwd, s.runtime, Date.now(), env) ||
-    pending(s.identity)
-  )
-    return false
+  if (!peer) return 'peer-missing'
+  if (!readPeerProfile(s.cwd)) return 'profile-unavailable'
+  if (peer.intelligence !== 'artificial') return 'not-artificial'
+  if (!peer.runtimes.includes(s.runtime)) return 'undeclared-runtime'
+  if (peer.cwd !== s.cwd) return 'cwd-mismatch'
+  if (isEphemeralPeer(s.cwd)) return 'ephemeral'
+  if (isStopped(cfg, s.identity)) return 'stopped'
+  if (hasNewEager(cfg, s.identity)) return 'new-eager'
+  if (hasFreshNext(cfg, s.identity)) return 'fresh-next'
+  if (hasFailoverFresh(cfg, s.identity)) return 'failover-fresh'
+  if (readLimitPark(cfg, s.identity)) return 'limit-park'
+  if (accountLimitActive(cfg, s.cwd, s.runtime, Date.now(), env)) return 'account-limit'
+  const busy = pending(s.identity)
+  if (busy) return busy === 'composer' ? 'composer-pending' : busy === 'approval' ? 'approval-pending' : 'pending'
   // Other active human bridges have no v1 observation contract yet.
-  if (
-    index.peers.some(
-      (p) =>
-        p.intelligence === 'natural' &&
-        p.runtimes.some((rt) => !['web', 'telegram'].includes(rt) && hostSessionAlive(rt + '-' + p.personality, env)),
-    )
-  )
-    return false
+  if (index.peers.some(p => p.intelligence === 'natural' &&
+    p.runtimes.some(rt => !['web', 'telegram'].includes(rt) && hostSessionAlive(rt + '-' + p.personality, env))))
+    return 'unsupported-bridge'
   const r = readContinuity(cfg, s.identity)
-  if (r && r.phase !== 'delivered' && r.phase !== 'cancelled') return false
-  if ((providerFailure(cfg, s.identity)?.retryAtMs ?? 0) > Date.now()) return false
-  if (listFailoverTasks(cfg).some((t) => t.identity === s.identity && t.state !== 'watching')) return false
-  return !listAcceptance(cfg.supervisorRunDir!).some(
-    (x) => x.identity === s.identity && ['prepared', 'sending', 'pending', 'unresolved'].includes(x.status),
-  )
+  if (r && r.phase !== 'delivered' && r.phase !== 'cancelled') return 'continuity-active'
+  if ((providerFailure(cfg, s.identity)?.retryAtMs ?? 0) > Date.now()) return 'provider-backoff'
+  if (listFailoverTasks(cfg).some(t => t.identity === s.identity && t.state !== 'watching')) return 'failover-active'
+  if (listAcceptance(cfg.supervisorRunDir!).some(
+    x => x.identity === s.identity && ['prepared', 'sending', 'pending', 'unresolved'].includes(x.status),
+  )) return 'acceptance-open'
 }
 
-function measured(cfg: LifecycleConfig, env: Env, s: SessionState, r: ReloadReply, idleFrom: number): Sample | undefined {
-  if (
-    !r.ok ||
-    !r.hosting ||
-    r.hosting !== token(cfg, env, s.identity) ||
-    !r.resumeRef ||
-    !r.sessionStartedMs ||
-    !r.contextTokens ||
-    !r.terminalMs ||
-    !r.userMs ||
-    r.terminalMs < r.userMs ||
-    r.inputSeq === undefined ||
-    (s.runtime === 'opencode' ? !r.nativeCursor : !r.nativeFile) ||
-    sessionQuarantined(cfg, s.identity, r.resumeRef)
-  )
-    return
+function available(cfg: LifecycleConfig, env: Env, s: SessionState, pending: Pending) {
+  return !unavailable(cfg, env, s, pending)
+}
+
+function measure(cfg: LifecycleConfig, env: Env, s: SessionState, r: ReloadReply, idleFrom: number): Sample | string {
+  if (!r.ok) return fenceReason(r)
+  if (!r.hosting) return 'hosting-missing'
+  if (r.hosting !== token(cfg, env, s.identity)) return 'hosting-changed'
+  if (!r.resumeRef) return 'resume-ref-missing'
+  if (!r.sessionStartedMs) return 'session-start-missing'
+  if (!r.contextTokens) return metricReason(r)
+  if (!r.terminalMs) return 'terminal-missing'
+  if (!r.userMs) return 'user-missing'
+  if (r.terminalMs < r.userMs) return 'terminal-before-user'
+  if (r.inputSeq === undefined) return 'input-seq-missing'
+  if (s.runtime === 'opencode' ? !r.nativeCursor : !r.nativeFile)
+    return s.runtime === 'opencode' ? 'cursor-missing' : 'native-file-missing'
+  if (sessionQuarantined(cfg, s.identity, r.resumeRef)) return 'session-quarantined'
   const work = read<number>(cfg.assessmentDir!, 'work/' + s.identity) ?? 0
   return {
     ...s,
@@ -390,7 +386,8 @@ async function reconcile(cfg: LifecycleConfig, env: Env, a: Active, pending: Pen
       if (expired) finish(cfg, env, a, 'unknown')
       return
     }
-    const newest = measured(cfg, env, a, r, a.idleFrom)
+    const result = measure(cfg, env, a, r, a.idleFrom)
+    const newest = typeof result === 'string' ? undefined : result
     if (a.sleeping || a.source === 'before-sleep' || Date.now() - a.idleFrom > cfg.idleSecs * 1000) {
       if (!(await restoreSleep(cfg, env, newest ?? a, lease))) return
     } else if (newest)
@@ -434,6 +431,7 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
   for (const id of ids) {
     const d = due.get(id)
     let candidate: Sample | undefined
+    let miss = 'active-reconciled' // reconcile may clear active before the reap check
     let stage = 'scan'
     const busy = Symbol()
     // Only acquisition contention is benign. A nested body or release
@@ -474,14 +472,20 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
                 now - (read<number>(dir, 'last-offer') ?? 0) < 300000)
             )
               return
-            if (!available(cfg, env, s, pending) || !hostSessionReady(id, env, cfg.supervisorRunDir)) return
+            const blocked = unavailable(cfg, env, s, pending)
+            if (blocked) { miss = blocked; return }
+            if (!hostSessionReady(id, env, cfg.supervisorRunDir)) { miss = 'host-not-ready'; return }
             const lease = await fenceHost(cfg.supervisorRunDir!, id, false, false, true)
             try {
-              const m = measured(cfg, env, s, lease.ready, d?.from ?? 0)
-              if (!m) return
-              if (await offer(cfg, env, m, !!d, lease, pending)) return
-              if (d && m.tokens >= 100000 && m.tokens <= 250000 && m.work && now - m.work <= 12 * hour)
-                candidate = snapshot(m)
+              const m = measure(cfg, env, s, lease.ready, d?.from ?? 0)
+              if (typeof m === 'string') { miss = m; return }
+              if (await offer(cfg, env, m, !!d, lease, pending)) { miss = 'offer-started'; return }
+              if (!d) return
+              if (!(m.tokens >= 100000)) miss = 'tokens-below-band'
+              else if (!(m.tokens <= 250000)) miss = 'tokens-above-band'
+              else if (!m.work) miss = 'work-missing'
+              else if (!(now - m.work <= 12 * hour)) miss = 'work-stale'
+              else candidate = snapshot(m)
             } finally {
               lease.close()
             }
@@ -551,10 +555,10 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
           const lease = await fenceHost(cfg.supervisorRunDir!, id, false, false, true)
           try {
             stage = 'resume-check'
-            const m = measured(cfg, env, saved, lease.ready, saved.idleFrom)
+            const m = measure(cfg, env, saved, lease.ready, saved.idleFrom)
             let reason: string
             if (!lease.ready.ok) reason = lease.ready.pending ? 'fence-pending' : 'fence-failed'
-            else if (!m) reason = 'no-sample'
+            else if (typeof m === 'string') reason = 'no-sample'
             else if (m.sessionId !== saved.sessionId || m.terminal !== saved.terminal || m.tokens !== saved.tokens)
               reason = 'sample-changed'
             else {
@@ -582,8 +586,19 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
             )
               return
             const outcome = d.reap()
-            if (outcome.action === 'reaped-idle' && candidate && hasIdleReaped(cfg, id))
-              save(dir, sleeping(id), { ...candidate, park: parkStamp(cfg, id) })
+            if (outcome.action === 'reaped-idle') {
+              stage = 'asleep'
+              if (candidate && hasIdleReaped(cfg, id)) {
+                miss = 'marker-read'
+                const park = parkStamp(cfg, id)
+                miss = 'snapshot-write'
+                save(dir, sleeping(id), { ...candidate, park })
+              } else if (outcome.reason !== OPERATOR_HALT_REASON) {
+                appendLifecycleEvent(cfg.eventLogDir, {
+                  ev: 'assessment-skip', identity: id, stage, reason: candidate ? 'marker-missing' : miss,
+                }, { env })
+              }
+            }
             if (outcome.action !== 'alive') results.push(outcome)
           }),
         )
@@ -591,7 +606,7 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
     } catch (e) {
       appendLifecycleEvent(cfg.eventLogDir, {
         ev: 'assessment-skip', identity: id, stage,
-        ...(e === busy ? { reason: 'busy' } : { reason: 'error', error: safeError(e) }),
+        ...(e === busy ? { reason: 'busy' } : { reason: stage === 'asleep' ? miss : 'error', error: safeError(e) }),
       }, { env })
     }
   }

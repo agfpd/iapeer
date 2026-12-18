@@ -154,3 +154,19 @@ resume skips also identify the preview and report the wake, native fence,
 sample or offer check. A pending fence is not proof of a busy model.
 An unsubmitted preview can return to sleep on reconciliation and wake
 again after the five-minute attempt guard; this is not a submission retry.
+
+With assessment enabled, an ordinary supervised idle reap that did not
+save a night snapshot emits one `ev=assessment-skip stage=asleep` for that
+identity, not an event per scan. The reason is the first failed snapshot
+check (availability, readiness, fence, native measurement, token band,
+work recency, idle marker or persistence), **not** an offer decision.
+A refused offer can still produce a snapshot. Storage errors include only
+a bounded error class. No new event for success, operator stop, ephemeral
+reap or disabled assessment. As with all lifecycle logs, absence alone is
+not proof of success (crash, rotation or unavailable log).
+
+The fence operation is unchanged. New hosts may add an optional diagnostic
+code. Only known codes and exact legacy errors map to specific categories;
+older combined errors cannot distinguish their subconditions retroactively.
+An unrecognized negative reply is classified by pending vs failed, never
+logged verbatim. No host restart is required for compatibility.

@@ -297,7 +297,8 @@ process.stdin.on('data',chunk=>{
   else setTimeout(()=>{end(0);state('idle')},50)
 })
 `
-for (const mode of ['keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matched', 'other', 'timeout'])
+const misses = ['claude-status', 'tokens-below-band', 'work-stale', 'work-missing', 'approval-pending', 'snapshot-write']
+for (const mode of [...misses, 'snapshot-ok', 'keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matched', 'other', 'timeout'])
   test(
     'fenced assessment ' + mode + ' without model access',
     async () => {
@@ -317,7 +318,7 @@ for (const mode of ['keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matc
         IAPEER_CLAUDE_BIN: join(root, 'reader'),
         IAPEER_READY_GATE_SECS: '4',
         IAPEER_BOOT_DEADLINE_SECS: '5',
-        MEASURE: cold ? '120000' : '260000',
+        MEASURE: mode === 'tokens-below-band' ? '99998' : cold || misses.includes(mode) || mode === 'snapshot-ok' ? '120000' : '260000',
         HOLD: ['keep', 'night'].includes(mode) ? 'no' : 'yes',
       }
       const cfg = loadLifecycleConfig(env),
@@ -329,6 +330,7 @@ for (const mode of ['keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matc
       const text = () => readFileSync(join(home, '.claude/projects', transcriptSlug(cwd), id + '.jsonl'), 'utf8')
       try {
         mkdirSync(home)
+        if (mode === 'claude-status') writeFileSync(join(home, 'pending'), 'SECRET')
         mkdirSync(join(cwd, '.iapeer'), { recursive: true })
         mkdirSync(env.IAPEER_ROOT)
         writeFileSync(
@@ -372,6 +374,35 @@ for (const mode of ['keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matc
           return next
         })
         save(dir, 'work/' + identity, now - 15000)
+        if (misses.includes(mode) || mode === 'snapshot-ok') {
+          if (mode === 'work-stale') save(dir, 'work/' + identity, now - 13 * hour)
+          if (mode === 'work-missing') drop(dir, 'work/' + identity)
+          if (mode === 'snapshot-write') mkdirSync(join(dir, 'asleep', identity + '.json'), { recursive: true })
+          const pass = () => assessmentPass(cfg, env, () => mode === 'approval-pending' ? 'approval' : false)
+          const events = () => readFileSync(join(cfg.eventLogDir, 'lifecycle.log'), 'utf8')
+            .split('\n').filter(line => line.includes('ev=assessment-skip') && line.includes('stage=asleep'))
+          cfg.idleSecs = 3600
+          await pass()
+          expect(events()).toHaveLength(0)
+          cfg.idleSecs = 0
+          await pass()
+          expect(hasIdleReaped(cfg, identity)).toBe(true)
+          expect(text()).not.toContain('iapeer assessment v1')
+          if (mode === 'snapshot-ok') {
+            expect(read(dir, 'asleep/' + identity)).toMatchObject({ tokens: 120001 })
+            expect(events()).toHaveLength(0)
+          } else {
+            if (mode !== 'snapshot-write') expect(read(dir, 'asleep/' + identity)).toBeUndefined()
+            expect(events()).toHaveLength(1)
+            expect(events()[0]).toContain('identity=claude-one stage=asleep reason=' + mode)
+            expect(events()[0]).not.toContain(root)
+            expect(events()[0]).not.toContain('SECRET')
+            await Bun.sleep(300)
+            await pass()
+            expect(events()).toHaveLength(1)
+          }
+          return
+        }
         if (mode === 'keep') {
           const result = await makeContinuityGate(cfg, env)(identity, true, async () => {
             await run()
