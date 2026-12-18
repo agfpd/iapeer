@@ -16,6 +16,7 @@
 // that installer (onboard delegates) and THEN calls deployRuntime; this module owns the
 // second half (read manifest → provision the declared set).
 
+import { locked, openDecision } from './acceptedLock.ts'
 import { spawnSync } from 'child_process'
 import { homedir } from 'os'
 import { type Runtime } from '../core/constants.ts'
@@ -185,6 +186,18 @@ export interface InstallRuntimePackageOptions {
  * `update-runtime` without the operator repeating --package every time.
  */
 export function installRuntimePackage(opts: InstallRuntimePackageOptions): InstallRuntimePackageResult {
+  if (opts.runtime !== 'telegram') return installResolvedRuntime(opts)
+  try {
+    return locked(opts.env ?? process.env, db => {
+      if (openDecision(db)) throw Error('accepted Telegram release awaiting recovery or commit')
+      return installResolvedRuntime(opts)
+    })
+  } catch (e) {
+    return { runtime: opts.runtime, state: 'failed', detail: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+function installResolvedRuntime(opts: InstallRuntimePackageOptions): InstallRuntimePackageResult {
   const env = opts.env ?? process.env
   const existing = readRuntimeManifest(opts.runtime, { env })
   const pkg = resolveRuntimePackage(opts.runtime, opts.package ?? existing?.package)

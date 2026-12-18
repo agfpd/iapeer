@@ -1914,6 +1914,7 @@ const VERBS: ReadonlyArray<{ sig: string; desc: string }> = [
   { sig: 'status', desc: 'host snapshot: version, daemon health, memory + voice slots (<provider> | none)' },
   { sig: 'live-runtime <peer>', desc: 'print the peer\'s CURRENT live runtime (freshest pane-log among pid-alive sessions; NOT default_runtime). Exit 1 + no output if none alive' },
   { sig: 'install-runtime <runtime> [--package pkg] [--npx]', desc: 'npx-install a runtime package + deploy its declared peer-set' },
+  { sig: 'accepted-runtime --protocol | telegram --accepted <uuid> …', desc: 'Reversible accepted Telegram v2 patch transaction. See docs/29-accepted-runtime.md.' },
   { sig: 'update-runtime <runtime> | --all [--force]', desc: "version-gate → re-install + re-provision declared set → restart the runtime's peers" },
   { sig: 'init [cwd] [--runtime r] [--description d]', desc: 'onboard the CURRENT folder as a peer (name = folder name; identity + MCP + doctrine)' },
   { sig: 'create <personality> [--runtime r] [--path dir] [--bin abs]', desc: 'create a peer anywhere (default ~/.iapeer/peers/<p>) + provision' },
@@ -2397,7 +2398,13 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
         out(`deployed runtime "${d.runtime}" (${d.peers.length} peer(s))\n`)
         return d.peers.some(p => p.bootstrap === 'failed' || p.selfConfig === 'failed') ? 1 : 0
       }
+      case 'accepted-runtime': {
+        const { acceptedCommand } = await import('../runtime/accepted.ts')
+        return acceptedCommand(rest, env, out)
+      }
       case 'update-runtime': {
+        if (['accepted','integrity','expected-version','from-version','from-sha256','compatibility','action'].some(k => k in flags))
+          return argErr(errOut, 'accepted deployment requires accepted-runtime, never update-runtime')
         // §(г) runtime-package update: version-gate (npm vs the manifest stamp) →
         // forced re-npx → idempotent re-provision (same path as install-runtime) →
         // restart the runtime's peers via the regular stop/start. A bare `update`

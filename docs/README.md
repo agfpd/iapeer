@@ -87,6 +87,8 @@ The sections are layered: from "install and use" to "understand the architecture
 
 - [27 — Local queue handoff](27-submission.md) — Telegram submission and shared daemon composer FIFO
 
+- [29 — Accepted runtime activation](29-accepted-runtime.md) — reversible, integrity-pinned Telegram v2 patch updates
+
 ## Status
 
 Provider reliability: [23 — Provider failover](23-failover.md) describes refusal evidence,
