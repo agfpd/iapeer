@@ -6,6 +6,7 @@ const fenceCodes = [
   'fence-held', 'client-count', 'opencode-input', 'opencode-launch',
   'claude-session-read', 'claude-pid', 'claude-cwd', 'claude-id', 'claude-status', 'claude-status-stale',
   'codex-enumeration', 'codex-lsof-error', 'codex-lsof-signal', 'codex-lsof-status',
+  'codex-lsof-timeout', 'codex-lsof-missing', 'codex-lsof-permission', 'codex-lsof-resource', 'codex-lsof-buffer',
   'codex-lsof-warning', 'codex-lsof-partial', 'codex-no-rollout', 'codex-multiple-rollouts',
   'codex-meta-read', 'codex-meta-type', 'codex-meta-cwd', 'codex-meta-id',
   'tail-unavailable', 'turn-missing', 'turn-not-terminal', 'terminal-before-input', 'user-before-input',

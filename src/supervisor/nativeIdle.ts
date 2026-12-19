@@ -103,7 +103,16 @@ export function codexNativeSession(childPid: number, cwd: string, env: NodeJS.Pr
     const r = spawnSync('/usr/sbin/lsof', ['-Fn', '-a', '-p', String(childPid)], { encoding: 'utf8', timeout: 1000 })
     // A failed or interrupted lsof can leave one plausible rollout in a
     // partial listing. Warnings can also indicate incomplete enumeration.
-    if (r.error) return report?.('codex-lsof-error')
+    if (r.error) {
+      switch ((r.error as NodeJS.ErrnoException).code) {
+        case 'ETIMEDOUT': return report?.('codex-lsof-timeout')
+        case 'ENOENT': return report?.('codex-lsof-missing')
+        case 'EACCES': case 'EPERM': return report?.('codex-lsof-permission')
+        case 'EMFILE': case 'ENFILE': case 'EAGAIN': case 'ENOMEM': return report?.('codex-lsof-resource')
+        case 'ENOBUFS': return report?.('codex-lsof-buffer')
+        default: return report?.('codex-lsof-error')
+      }
+    }
     if (r.signal) return report?.('codex-lsof-signal')
     if (r.status !== 0) return report?.('codex-lsof-status')
     if (r.stderr?.trim()) return report?.('codex-lsof-warning')

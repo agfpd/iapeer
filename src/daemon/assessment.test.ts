@@ -1,5 +1,6 @@
 import { createServer } from 'node:net'
-import { test, expect } from 'bun:test'
+import { test, expect, spyOn } from 'bun:test'
+import * as reload from '../supervisor/reload.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -298,6 +299,150 @@ process.stdin.on('data',chunk=>{
 })
 `
 const misses = ['claude-status', 'tokens-below-band', 'work-stale', 'work-missing', 'approval-pending', 'snapshot-write']
+const codexReader = String.raw`
+import {openSync,appendFileSync,existsSync} from 'node:fs'
+const file=process.env.CODEX_HOME+'/sessions/rollout-lab.jsonl'
+const fresh=!existsSync(file)
+const fd=openSync(file,'a')
+const emit=(type,payload)=>appendFileSync(fd, JSON.stringify({timestamp:new Date(),type,payload})+'\n')
+if(fresh){
+  emit('session_meta',{cwd:process.cwd(),id:'11111111-1111-4111-8111-111111111111'})
+  emit('event_msg',{type:'user_message'})
+  emit('event_msg',{type:'token_count',info:{last_token_usage:{total_tokens:226000}}})
+  emit('event_msg',{type:'task_complete'})
+}
+appendFileSync(process.env.HOME+'/argv',JSON.stringify(process.argv)+'\n')
+process.stdin.setRawMode(true)
+process.stdout.write('› \x1b[2mAsk Codex to do anything\x1b[0m\r\n')
+process.stdin.on('data',b=>appendFileSync(process.env.HOME+'/input',b))
+`
+
+test.each(['recover', 'persistent', 'ambiguous', 'incoming', 'replacement'])(
+  'Codex sleep grace: %s',
+  async (mode) => {
+    const root = realpathSync(mkdtempSync('/tmp/ias-'))
+    const identity = 'codex-one',
+      cwd = join(root, 'peer'),
+      home = join(root, 'home')
+    const env = {
+      PATH: process.env.PATH,
+      HOME: home,
+      CODEX_HOME: join(home, '.codex'),
+      IAPEER_TEST_SANDBOX: '1',
+      IAPEER_ROOT: join(root, 'iap'),
+      IAPEER_LAUNCHAGENTS_DIR: join(root, 'agents'),
+      IAPEER_SOCK_DIR: join(root, 's'),
+      IAPEER_CODEX_BIN: join(root, 'reader'),
+      IAPEER_READY_GATE_SECS: '4',
+      IAPEER_BOOT_DEADLINE_SECS: '5',
+    }
+    const cfg = loadLifecycleConfig(env),
+      dir = cfg.assessmentDir!
+    const real = reload.fenceHost
+    const fence = spyOn(reload, 'fenceHost')
+    const fail = (diagnostic: reload.ReloadReply['diagnostic']) =>
+      fence.mockResolvedValueOnce({
+        ready: { ok: false, pending: true, diagnostic, error: 'SECRET' },
+        close() {},
+        assess: async () => {
+          throw Error()
+        },
+        retire: async () => {
+          throw Error()
+        },
+      })
+    let close: (() => void) | undefined
+    try {
+      mkdirSync(join(env.CODEX_HOME, 'sessions'), { recursive: true })
+      mkdirSync(join(cwd, '.iapeer'), { recursive: true })
+      mkdirSync(env.IAPEER_ROOT)
+      writeFileSync(
+        join(cwd, '.iapeer/peer-profile.json'),
+        JSON.stringify({ personality: 'one', default_runtime: 'codex' }),
+      )
+      writeFileSync(
+        join(env.IAPEER_ROOT, 'peers-profiles.json'),
+        JSON.stringify({
+          version: 2,
+          peers: [{ personality: 'one', cwd, runtime: 'codex', runtimes: ['codex'], intelligence: 'artificial' }],
+        }),
+      )
+      writeFileSync(join(root, 'reader.mjs'), codexReader)
+      writeFileSync(
+        env.IAPEER_CODEX_BIN,
+        '#!/bin/sh\nexec "' + process.execPath + '" "' + join(root, 'reader.mjs') + '" "$@"\n',
+        { mode: 0o700 },
+      )
+      writeFileSync(join(home, 'input'), '')
+      expect(
+        (await wakeOrSpawn({ personality: 'one', task: '', suppressInitialPrompt: true }, { cfg, env })).status,
+      ).toBe('READY')
+      cfg.idleSecs = 0
+      await Bun.sleep(1100)
+      const enable = (hour: number) => {
+        const d = ((new Date().getUTCHours() - hour + 36) % 24) - 12
+        save(dir, 'enabled', { v: 1, enabled: true, timeZone: 'Etc/GMT' + (d >= 0 ? '+' : '') + d })
+      }
+      enable(13)
+      heartbeats(dir, Date.now())
+      close = await bridges(dir)
+      save(dir, 'work/' + identity, Date.now() - 15000)
+      const run = () => assessmentPass(cfg, env, () => false)
+      const logs = () => readFileSync(join(cfg.eventLogDir, 'lifecycle.log'), 'utf8')
+      fail(mode === 'recover' ? 'codex-lsof-error' : 'codex-lsof-timeout')
+      await run()
+      expect(hasIdleReaped(cfg, identity)).toBe(false)
+      expect(logs()).toContain('ev=assessment-defer')
+      await withWakeLock({ ...cfg, wakeLockRetries: 0 }, identity + '.ingress', async () => {})
+      if (mode === 'persistent') fail('codex-lsof-timeout')
+      if (mode === 'ambiguous') fail('codex-multiple-rollouts')
+      if (mode === 'replacement') {
+        fence.mockImplementationOnce(async (...args) => {
+          const actual = await real(...args)
+          return { ...actual, ready: { ...actual.ready, hosting: 'host:other' } }
+        })
+        await run()
+        expect(logs()).toContain('stage=asleep reason=hosting-changed')
+        expect(read(dir, 'asleep/' + identity)).toBeUndefined()
+        return
+      }
+      if (mode === 'incoming') {
+        await assessmentPass(cfg, env, () => true)
+        expect(hasIdleReaped(cfg, identity)).toBe(false)
+        expect(read(dir, 'asleep/' + identity)).toBeUndefined()
+        expect(fence).toHaveBeenCalledTimes(1)
+        return
+      }
+      await run()
+      expect(hasIdleReaped(cfg, identity)).toBe(true)
+      expect(logs()).not.toContain('SECRET')
+      const saved = read<Sample>(dir, 'asleep/' + identity)
+      if (mode !== 'recover') {
+        expect(saved).toBeUndefined()
+        expect(logs()).toContain(
+          'stage=asleep reason=' + (mode === 'persistent' ? 'codex-lsof-timeout' : 'codex-multiple-rollouts'),
+        )
+        return
+      }
+      expect(saved).toMatchObject({ tokens: 226000, sessionId: '11111111-1111-4111-8111-111111111111' })
+      await Bun.sleep(500)
+      enable(2)
+      await run()
+      await Bun.sleep(300)
+      expect(readFileSync(join(home, 'argv'), 'utf8')).toContain('"resume","' + saved!.sessionId + '"')
+      expect(read<Active>(dir, 'active/' + identity)?.source).toBe('night')
+      await run()
+      expect(readFileSync(join(home, 'input'), 'utf8').match(/iapeer assessment v1/g)).toHaveLength(1)
+    } finally {
+      fence.mockRestore()
+      close?.()
+      killPtyHost(identity, env)
+      await Bun.sleep(350)
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+  20000,
+)
 for (const mode of [...misses, 'snapshot-ok', 'keep', 'park', 'night', 'delayed', 'busy', 'arrival', 'matched', 'other', 'timeout'])
   test(
     'fenced assessment ' + mode + ' without model access',

@@ -92,6 +92,11 @@ test('assessment distinguishes Codex enumeration, native watermark and usage wit
       return nativeIdle({ runtime: 'codex', childPid: 123, cwd: root, env: { HOME: root }, lastInputAt: 2000 })
     }
     expect(fenceReason(inspect({ stderr: 'SECRET' }))).toBe('codex-lsof-warning')
+    for (const [code, category] of [['ETIMEDOUT','timeout'], ['ENOENT','missing'], ['EPERM','permission'],
+      ['EMFILE','resource'], ['ENOBUFS','buffer'], ['SECRET','error']]) {
+      expect(fenceReason(inspect({ error: Object.assign(new Error('SECRET'), { code }), signal: 'SIGTERM' })))
+        .toBe('codex-lsof-' + category)
+    }
     expect(fenceReason(inspect({ stdout: 'p123\n' }))).toBe('codex-no-rollout')
     expect(fenceReason(inspect({ stdout: complete.stdout + 'n' + dir + '/other.jsonl\n' }))).toBe('codex-multiple-rollouts')
     const meta = line({ type: 'session_meta', timestamp: new Date(1), payload: { id: 'lab', cwd: root } })
