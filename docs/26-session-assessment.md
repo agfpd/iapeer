@@ -68,6 +68,15 @@ A switch change is not an interrupt of an input already submitted.
 
 ## Daemon decision and recovery
 
+For a due Codex peer, a transient lsof failure (timeout, resource pressure,
+signal or unclassified error including .184) can defer ordinary sleep until
+the next supervision pass once per idle episode in this daemon. Log
+`assessment-defer` with a closed reason. Retain no sample, lock, lease or
+delivery across passes. Re-evaluate from scratch; never retry a submission.
+Ambiguous rollouts do not qualify. New supervisors distinguish timeout,
+missing executable, permission, resource and buffer errors; old codes
+remain coarse until natural restart. No bridge or threshold change.
+
 One existing supervision pass owns both the pre-sleep decision and the
 window scan. Synchronous heal-at-wake defers ordinary idle reaps to that
 pass when enabled. No catch-up queue. Exclude ephemeral and infrastructure

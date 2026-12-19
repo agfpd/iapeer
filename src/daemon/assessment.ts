@@ -412,6 +412,13 @@ function safeError(e: unknown): string {
   return 'unexpected'
 }
 
+// One grace tick, not a timer in the ingress/wake locks. Keep only the
+// consumed budget, never a candidate or a reference to the reap closure.
+const sleepGrace = new WeakMap<LifecycleConfig, Map<string, string>>()
+const transientEnumeration = new Set([
+  'codex-lsof-timeout', 'codex-lsof-resource', 'codex-lsof-signal', 'codex-lsof-error', // also .184
+])
+
 export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pending): Promise<SuperviseOutcome[]> {
   const dir = cfg.assessmentDir
   if (!dir || !enabled(dir)) return superviseTick(cfg, { env })
@@ -424,6 +431,9 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
       return true
     },
   })
+  const spent = sleepGrace.get(cfg) ?? new Map<string, string>()
+  sleepGrace.set(cfg, spent)
+  for (const id of spent.keys()) if (!due.has(id)) spent.delete(id)
   const quiet = { ...cfg, wakeLockRetries: 0 }
   const alive = readSessionStates(cfg)
   const byId = new Map(alive.map((s) => [s.identity, s]))
@@ -431,6 +441,8 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
   for (const id of ids) {
     const d = due.get(id)
     let candidate: Sample | undefined
+    let defer = false
+    let hosting: string | null = null
     let miss = 'active-reconciled' // reconcile may clear active before the reap check
     let stage = 'scan'
     const busy = Symbol()
@@ -475,10 +487,25 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
             const blocked = unavailable(cfg, env, s, pending)
             if (blocked) { miss = blocked; return }
             if (!hostSessionReady(id, env, cfg.supervisorRunDir)) { miss = 'host-not-ready'; return }
+            if (d && s.runtime === 'codex') hosting = token(cfg, env, id)
             const lease = await fenceHost(cfg.supervisorRunDir!, id, false, false, true)
             try {
+              if (hosting && token(cfg, env, id) !== hosting) return
               const m = measure(cfg, env, s, lease.ready, d?.from ?? 0)
-              if (typeof m === 'string') { miss = m; return }
+              if (typeof m === 'string') {
+                miss = m
+                if (d && hosting && transientEnumeration.has(m)) {
+                  const episode = JSON.stringify([hosting, s.wokeAt, d.from])
+                  if (spent.get(id) !== episode) {
+                    spent.set(id, episode)
+                    defer = true
+                    appendLifecycleEvent(cfg.eventLogDir, {
+                      ev: 'assessment-defer', identity: id, stage: 'before-sleep', reason: m,
+                    }, { env })
+                  }
+                }
+                return
+              }
               if (await offer(cfg, env, m, !!d, lease, pending)) { miss = 'offer-started'; return }
               if (!d) return
               if (!(m.tokens >= 100000)) miss = 'tokens-below-band'
@@ -577,11 +604,13 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
         })
       })
       stage = 'reap-check'
-      if (d && !activeFor(cfg, id) && byId.has(id) && hostSessionAlive(id, env)) {
+      if (d && !defer && !activeFor(cfg, id) && byId.has(id) && hostSessionAlive(id, env)) {
         await locked(id + '.ingress', 'reap-check', () =>
           locked(id, 'reap', async () => {
             if (
               activeFor(cfg, id) ||
+              (hosting && token(cfg, env, id) !== hosting) ||
+              (spent.has(id) && pending(id)) ||
               !readSessionStates(cfg).some((x) => x.identity === id && x.wokeAt === byId.get(id)?.wokeAt)
             )
               return
