@@ -45,7 +45,7 @@ import {
   confirmedEvidence,
   observeHistory,
   sameSlot,
-  hour,
+  workLookbackMs,
   keys,
   prompt,
   read,
@@ -479,7 +479,7 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
               !d &&
               (!conf ||
                 !work ||
-                now - work > 12 * hour ||
+                now - work > workLookbackMs ||
                 !clock(now, conf.timeZone).window ||
                 now - (read<number>(dir, 'last-offer') ?? 0) < 300000)
             )
@@ -511,7 +511,7 @@ export async function assessmentPass(cfg: LifecycleConfig, env: Env, pending: Pe
               if (!(m.tokens >= 100000)) miss = 'tokens-below-band'
               else if (!(m.tokens <= 250000)) miss = 'tokens-above-band'
               else if (!m.work) miss = 'work-missing'
-              else if (!(now - m.work <= 12 * hour)) miss = 'work-stale'
+              else if (!(now - m.work <= workLookbackMs)) miss = 'work-stale'
               else candidate = snapshot(m)
             } finally {
               lease.close()

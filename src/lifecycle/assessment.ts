@@ -11,6 +11,7 @@ import type { LifecycleConfig, SessionState } from './index.ts'
 import type { OpencodeInputRef } from '../opencode/control.ts'
 
 export const hour = 3600000
+export const workLookbackMs = 24 * hour
 export type Source = 'night' | 'before-sleep'
 export type Config = { v: 1; enabled: true; timeZone?: string }
 export interface Sample extends SessionState {
@@ -259,7 +260,7 @@ export function eligible(dir: string, s: Sample, due: boolean, now: number) {
       !Number.isSafeInteger(s.work) ||
       s.work <= 0 ||
       s.work > now ||
-      now - s.work > 12 * hour ||
+      now - s.work > workLookbackMs ||
       now - sent < 300000
     )
       return

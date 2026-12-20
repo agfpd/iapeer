@@ -157,9 +157,9 @@ test('fail closed, exact thresholds, clock from actual submission, session-scope
       cwd: dir,
       wokeAt: now - hour,
       sessionId: 'session-a',
-      sessionStart: now - 15 * hour,
+      sessionStart: now - 25 * hour,
       terminal: now - hour,
-      work: now - 12 * hour,
+      work: now - 24 * hour,
       idleFrom: now - hour,
       tokens: 100000,
     }
@@ -308,7 +308,7 @@ const emit=(type,payload)=>appendFileSync(fd, JSON.stringify({timestamp:new Date
 if(fresh){
   emit('session_meta',{cwd:process.cwd(),id:'11111111-1111-4111-8111-111111111111'})
   emit('event_msg',{type:'user_message'})
-  emit('event_msg',{type:'token_count',info:{last_token_usage:{total_tokens:226000}}})
+  emit('event_msg',{type:'token_count',info:{last_token_usage:{total_tokens:Number(process.env.FOOTPRINT)}}})
   emit('event_msg',{type:'task_complete'})
 }
 appendFileSync(process.env.HOME+'/argv',JSON.stringify(process.argv)+'\n')
@@ -317,7 +317,8 @@ process.stdout.write('› \x1b[2mAsk Codex to do anything\x1b[0m\r\n')
 process.stdin.on('data',b=>appendFileSync(process.env.HOME+'/input',b))
 `
 
-test.each(['recover', 'persistent', 'ambiguous', 'incoming', 'replacement'])(
+const windows = ['live-night', 'sleep-night', 'live-reserve', 'sleep-reserve']
+test.each([...windows, 'recover', 'persistent', 'ambiguous', 'incoming', 'replacement'])(
   'Codex sleep grace: %s',
   async (mode) => {
     const root = realpathSync(mkdtempSync('/tmp/ias-'))
@@ -327,6 +328,7 @@ test.each(['recover', 'persistent', 'ambiguous', 'incoming', 'replacement'])(
     const env = {
       PATH: process.env.PATH,
       HOME: home,
+      FOOTPRINT: windows.includes(mode) ? '103281' : '226000',
       CODEX_HOME: join(home, '.codex'),
       IAPEER_TEST_SANDBOX: '1',
       IAPEER_ROOT: join(root, 'iap'),
@@ -389,6 +391,28 @@ test.each(['recover', 'persistent', 'ambiguous', 'incoming', 'replacement'])(
       save(dir, 'work/' + identity, Date.now() - 15000)
       const run = () => assessmentPass(cfg, env, () => false)
       const logs = () => readFileSync(join(cfg.eventLogDir, 'lifecycle.log'), 'utf8')
+      if (windows.includes(mode)) {
+        const sleeping = mode.startsWith('sleep')
+        const target = mode.endsWith('night') ? 1 : 6
+        // Previous local day 12:10. Skip the primary entirely in reserve cases.
+        const now = Date.now()
+        const work = now - now % hour - (24 + target - 12) * hour + 10 * 60000
+        save(dir, 'work/' + identity, work)
+        if (sleeping) {
+          await run()
+          expect(hasIdleReaped(cfg, identity)).toBe(true)
+          await Bun.sleep(500)
+        }
+        cfg.idleSecs = 3600
+        enable(target)
+        await run()
+        await Bun.sleep(300)
+        await run()
+        const count = readFileSync(join(home, 'input'), 'utf8').match(/iapeer assessment v1/g)?.length ?? 0
+        expect(count).toBe(1)
+        expect(read<Active>(dir, 'active/' + identity)).toMatchObject({ sleeping, tokens: 103281 })
+        return
+      }
       fail(mode === 'recover' ? 'codex-lsof-error' : 'codex-lsof-timeout')
       await run()
       expect(hasIdleReaped(cfg, identity)).toBe(false)
@@ -520,7 +544,7 @@ for (const mode of [...misses, 'snapshot-ok', 'keep', 'park', 'night', 'delayed'
         })
         save(dir, 'work/' + identity, now - 15000)
         if (misses.includes(mode) || mode === 'snapshot-ok') {
-          if (mode === 'work-stale') save(dir, 'work/' + identity, now - 13 * hour)
+          if (mode === 'work-stale') save(dir, 'work/' + identity, now - 25 * hour)
           if (mode === 'work-missing') drop(dir, 'work/' + identity)
           if (mode === 'snapshot-write') mkdirSync(join(dir, 'asleep', identity + '.json'), { recursive: true })
           const pass = () => assessmentPass(cfg, env, () => mode === 'approval-pending' ? 'approval' : false)
