@@ -19,6 +19,7 @@
 // backstop).
 
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { lockSync } from 'proper-lockfile'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -60,6 +61,21 @@ function trustKeys(dir: string, cwd: string): string[] {
   return keys
 }
 
+// Claude 2.1.355 uses the same .claude.json.lock directory. Serialize the entire
+// read/merge/rename with native writers too. prepareLaunch is synchronous: bound
+// contention rather than parking the launcher indefinitely. Do not break a live lock.
+function lockConfig(path: string): () => void {
+  const deadline = performance.now() + 500
+  for (;;) {
+    try {
+      return lockSync(path, { realpath: false, stale: 60_000 })
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ELOCKED' || performance.now() >= deadline) throw e
+      Bun.sleepSync(10)
+    }
+  }
+}
+
 export function ensureClaudeTrust(dirs: readonly string[], cwd: string, env: NodeJS.ProcessEnv, guardEnv: NodeJS.ProcessEnv = env): ClaudeTrustOutcome {
   const path = claudeGlobalConfigPath(env)
   // Test isolation: a sandboxed run must never mutate the real host config.
@@ -68,29 +84,34 @@ export function ensureClaudeTrust(dirs: readonly string[], cwd: string, env: Nod
   }
   try {
     const keys = [...new Set(dirs.flatMap(d => trustKeys(d, cwd)))]
-    const exists = existsSync(path)
-    const text = exists ? readFileSync(path, 'utf8') : ''
-    let config: Record<string, unknown>
-    if (text.trim()) {
-      const parsed: unknown = JSON.parse(text)
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('config is not a JSON object')
-      config = parsed as Record<string, unknown>
-    } else config = {}
-    const projects = (config.projects && typeof config.projects === 'object' && !Array.isArray(config.projects)
-      ? config.projects : {}) as Record<string, Record<string, unknown> | undefined>
-    const added = keys.filter(k => projects[k]?.hasTrustDialogAccepted !== true)
-    if (!added.length) return { path, state: 'already' }
-    for (const k of added) {
-      const prev = projects[k]
-      projects[k] = { ...(prev && typeof prev === 'object' ? prev : {}), hasTrustDialogAccepted: true }
-    }
-    config.projects = projects
-    const mode = exists ? statSync(path).mode & 0o777 : 0o600
     mkdirSync(dirname(path), { recursive: true })
-    const tmp = join(dirname(path), `.claude.json.iapeer-${process.pid}-${Date.now()}.tmp`)
-    writeFileSync(tmp, JSON.stringify(config, null, 2), { mode })
-    renameSync(tmp, path)
-    return { path, state: 'written', added }
+    const release = lockConfig(path)
+    try {
+      const exists = existsSync(path)
+      const text = exists ? readFileSync(path, 'utf8') : ''
+      let config: Record<string, unknown>
+      if (text.trim()) {
+        const parsed: unknown = JSON.parse(text)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('config is not a JSON object')
+        config = parsed as Record<string, unknown>
+      } else config = {}
+      const projects = (config.projects && typeof config.projects === 'object' && !Array.isArray(config.projects)
+        ? config.projects : {}) as Record<string, Record<string, unknown> | undefined>
+      const added = keys.filter(k => projects[k]?.hasTrustDialogAccepted !== true)
+      if (!added.length) return { path, state: 'already' }
+      for (const k of added) {
+        const prev = projects[k]
+        projects[k] = { ...(prev && typeof prev === 'object' ? prev : {}), hasTrustDialogAccepted: true }
+      }
+      config.projects = projects
+      const mode = exists ? statSync(path).mode & 0o777 : 0o600
+      const tmp = join(dirname(path), `.claude.json.iapeer-${process.pid}-${Date.now()}.tmp`)
+      writeFileSync(tmp, JSON.stringify(config, null, 2), { mode })
+      renameSync(tmp, path)
+      return { path, state: 'written', added }
+    } finally {
+      release()
+    }
   } catch (e) {
     return { path, state: 'failed', detail: e instanceof Error ? e.message : String(e) }
   }

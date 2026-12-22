@@ -82,3 +82,24 @@ describe('claude adapter — trust', () => {
     expect(claudeAdapter.isInputReady(ADD_DIR_MODAL(false))).toBe(false)
   })
 })
+
+test('2.1.355 MCP checkboxes: follow the cursor, never toggle native choices', () => {
+  const header = '2 new MCP servers found in this project\n'
+  const keys = (rows: string) => claudeAdapter.bootDialogKeys(header + rows)
+  expect(keys('  ❯ [✔] iapeer\n    [✔] iapeer-memory\n       Enable selected')).toEqual(['Down'])
+  expect(keys('    [✔] iapeer\n  ❯ [ ] disabled\n       Enable selected')).toEqual(['Down'])
+  expect(keys('    [✔] iapeer\n  ❯    Enable selected')).toEqual(['Enter'])
+  expect(keys('    [✔] iapeer\n       Enable selected')).toBeNull()
+  expect(keys('Your organization requires approval for this tool\n❯ Enable selected')).toBeNull()
+  expect(keys('[✔] iapeer\n❯ 1. Yes')).toEqual(['Enter'])
+})
+
+test('a native writer holding .claude.json.lock is not overwritten', () => {
+  const dir = tmp()
+  const path = join(dir, '.claude.json')
+  mkdirSync(path + '.lock')
+  writeFileSync(path, '{"projects":{}}')
+  expect(ensureClaudeTrust(['/'], '/', { CLAUDE_CONFIG_DIR: dir }).state).toBe('failed')
+  expect(read(path)).toEqual({ projects: {} })
+  expect(statSync(path + '.lock').isDirectory()).toBe(true)
+})

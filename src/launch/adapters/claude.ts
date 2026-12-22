@@ -81,7 +81,7 @@ const CLAUDE_BOOT_DIALOG_MARKERS = [
 // gated isInputReady forever, the wake failed 'never-became-ready', the message was lost (live
 // incident). Require the dialog's DISTINGUISHING context ("found in this project") too — a
 // conversational mention of the topic phrase does not carry it. Suppressed at the source by
-// enableAllProjectMcpServers (init); Enter-confirmed here as a backstop.
+// enableAllProjectMcpServers (init); confirmed here as a backstop.
 function mcpApprovalActive(pane: string): boolean {
   return pane.includes('new MCP server') && pane.includes('found in')
 }
@@ -404,11 +404,8 @@ export const claudeAdapter: RuntimeAdapter = {
    *     iteration; Enter can never hit the bad default. If the layout ever changes the
    *     loop Downs until the boot deadline and the wake fails LOUD.
    *   - SINGLE-CONFIRM modals (folder-trust / external-import / dev-channels / theme /
-   *     project MCP-server approval) → ['Enter']: the default-highlighted option IS
-   *     the proceed path, so a bare Enter clears each. The MCP approval pre-checks the
-   *     servers [✔] (Enter enables them, Esc rejects all) — it is also suppressed at
-   *     the source by enableAllProjectMcpServers (init), so the Enter here is a
-   *     backstop. (claude-start.sh:341.)
+   *     project MCP-server approval on older versions) → ['Enter']. On the
+   *     checkbox form, navigate to Enable selected without toggling servers.
    *   - anything else (incl. the post-select "Resuming…" load state) → null (wait).
    */
   /**
@@ -446,14 +443,18 @@ export const claudeAdapter: RuntimeAdapter = {
     if (isTrustDialog(pane) && /No,\s*exit/.test(pane)) {
       return /❯\s*(?:\d\.\s*)?Yes\b/.test(pane) ? ['Enter'] : ['Down']
     }
+    // In 2.1.355 Enter on a server toggles it. Preserve native selections.
+    if (mcpApprovalActive(pane)) {
+      if (pane.includes(ORG_POLICY_APPROVAL)) return null
+      if (!pane.includes('Enable selected') && !pane.includes('space to select')) return ['Enter'] // legacy
+      if (/^[ \t]*❯[ \t]+Enable selected[ \t]*$/m.test(pane)) return ['Enter']
+      if (/^[ \t]*❯[ \t]+\[.\]/m.test(pane)) return ['Down']
+      return null
+    }
     if (
       pane.includes('trust this folder') ||
       pane.includes('Allow external CLAUDE.md file imports?') ||
       pane.includes('I am using this for local development') ||
-      // Project MCP-server approval (servers pre-checked [✔]; Enter confirms, Esc rejects all).
-      // enableAllProjectMcpServers normally suppresses it; this is the backstop. В39: full-signature
-      // (topic + "found in") so a conversational mention never triggers a stray Enter.
-      mcpApprovalActive(pane) ||
       // First-run theme picker (clean host): the default-highlighted row is always a
       // valid theme (any choice is harmless for a headless peer), so a bare Enter
       // accepts it. Without this the picker blocks the boot forever on a fresh host.
