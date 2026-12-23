@@ -1,3 +1,4 @@
+import { lastCodexPrompt } from '../launch/codexReadiness.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { frame, FRAME_VIEWPORT, VIEWPORT_CAPABILITY, FRAME_DATA, FRAME_RESIZE, makeFramer, sizePayload } from './protocol.ts'
 import { attachedPath, inputProtocolPath, readGeometry, sockPath } from './paths.ts'
@@ -5,16 +6,33 @@ import { attachedPath, inputProtocolPath, readGeometry, sockPath } from './paths
 /** Read the running host's OWN emulator, never the shared cross-session pane-log.
  * Legacy hosts already implement same-size attach: no resize or input is sent to the child. */
 export async function captureHostViewport(runDir: string, session: string): Promise<string | null> {
-  return (await captureHostState(runDir, session))?.text ?? null
+  return (await readState(runDir, session))?.text ?? null
 }
 
 /** One consistent emulator snapshot, including styled composer occupancy (dim ghost text is empty). */
 export async function captureHostState(runDir: string, session: string): Promise<{ text: string; composerOccupied: boolean; inputSeq?: number } | null> {
+  const first = await readState(runDir, session)
+  if (!first || first.inputSeq === undefined || first.doublePrompt === true) return first
+  const prompt = lastCodexPrompt(first.text)
+  if (prompt?.[1] !== '»') return first
+  // Pre-upgrade viewport-v1 supervisors derive occupancy from › only.
+  // Re-evaluate style locally without dropping the native input fence.
+  const styled = await readState(runDir, session, 'styled')
+  if (!styled || lastCodexPrompt(styled.text)?.[0] !== prompt[0]) return null
+  const last = await readState(runDir, session, 'direct')
+  if (!last || last.inputSeq !== first.inputSeq || lastCodexPrompt(last.text)?.[0] !== prompt[0]) return null
+  return { ...last, composerOccupied: styled.composerOccupied }
+}
+
+type Snapshot = { text: string; composerOccupied: boolean; inputSeq?: number; doublePrompt?: boolean }
+async function readState(runDir: string, session: string, mode?: 'styled' | 'direct'): Promise<Snapshot | null> {
   let direct = false
   if (session.startsWith('codex-') && !existsSync(attachedPath(runDir, session))) {
     try { direct = readFileSync(inputProtocolPath(runDir, session), 'utf8').split('\n').includes(VIEWPORT_CAPABILITY) }
     catch { /* legacy host */ }
   }
+  if (mode && !direct) return null
+  if (mode === 'styled') direct = false
   const geometry = readGeometry(runDir, session)
   if (!geometry) return null
   const { cols, rows } = geometry

@@ -40,7 +40,7 @@
 // .sh:94-122 runs the currency gate OUTSIDE the tmux launch; it is not ported.)
 
 import { homedir } from 'os'
-import { codexInputReady } from '../codexReadiness.ts'
+import { codexInputReady, codexPromptGlyphs } from '../codexReadiness.ts'
 import { join } from 'path'
 import { existsSync, readdirSync, realpathSync, statSync } from 'fs'
 import { preSeedCodexHooksTrust } from '../codexHooksTrust.ts'
@@ -211,7 +211,7 @@ export const codexAdapter: RuntimeAdapter = {
 
   /**
    * Delivery markers for submitIntoTui (docs/Рантайм codex "Доставка"):
-   *   - promptGlyphs ['›'] — codex's input-row arrow (the same stable invariant as
+   *   - promptGlyphs ['›', '»'] — codex's input-row arrow (the same stable invariant as
    *     isInputReady's '› ' check; the exact glyph the prompt row starts with).
    *     codex-only, so a stray claude '❯' no longer false-matches.
    *   - pastePatterns '[Pasted text' / '[Image #' — kept identical to claude (the
@@ -220,7 +220,7 @@ export const codexAdapter: RuntimeAdapter = {
    *     marker remains the primary landed-signal regardless).
    */
   deliveryMarkers: {
-    promptGlyphs: ['›'],
+    promptGlyphs: [...codexPromptGlyphs],
     pastePatterns: [/\[Pasted text/, /\[Image #/],
     ghostTextSgr: ['2', '38;5;246'],
   },
@@ -355,7 +355,7 @@ export const codexAdapter: RuntimeAdapter = {
    *   - pane does NOT include 'Press enter to continue' — the update screen (and
    *     other "press enter" startup prompts) is gone (belt-and-suspenders: the
    *     boot loop answers known dialogs via bootDialogKeys BEFORE asking this).
-   *   - some line, trimStart, startsWith '› ' — the rendered input arrow at the
+   *   - some line, trimStart, starts with '› ' or '» ' — the rendered input arrow at the
    *     start of the composer row. (Codex rotates its top-of-pane tip line, so
    *     the input arrow is the stable ready invariant — not any single tip.)
    *

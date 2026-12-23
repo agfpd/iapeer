@@ -6,11 +6,11 @@ import { killSession, startSupervisorDaemon } from './index.ts'
 import { attachedPath, inputProtocolPath } from './paths.ts'
 import { deliverToHost, sendControlToHost } from './deliver.ts'
 
-test('Codex capture ignores unrelated repaint, preserves styled occupancy and never attaches', async () => {
+for (const glyph of ['›', '»']) test(glyph + ' Codex capture ignores unrelated repaint, preserves styled occupancy and never attaches', async () => {
   const runDir = mkdtempSync('/tmp/viewport-'), session = 'codex-viewport'
   const script = String.raw`
     process.stdin.setRawMode(true)
-    const show = text => process.stdout.write('\x1b[H\x1b[2K› ' + text)
+    const show = text => process.stdout.write('\x1b[H\x1b[2K${glyph} ' + text)
     show('\x1b[2mghost\x1b[0m')
     const timer = setInterval(() => process.stdout.write('\x1b[3;1H' + Date.now()), 20)
     process.stdin.on('data', () => { clearInterval(timer); show('human draft') })

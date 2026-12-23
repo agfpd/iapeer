@@ -3,6 +3,7 @@
 // import → no runtime dependency beyond the Terminal instance the caller already holds; hermetically
 // testable. (Formerly src/shadow/render.ts — kept after the tmux→pty cutover retired the shadow
 // burn-in observer; only the observer modules were removed, this leaf survives.)
+import { codexPromptGlyphs } from '../launch/codexReadiness.ts'
 import type { Terminal } from '@xterm/headless'
 
 /**
@@ -36,7 +37,7 @@ export function modelToPlainText(term: Terminal, cols: number, rows: number): st
 // is text-only (→ monochrome) and a hand-rolled rows dump can't reproduce the grid+cursor the way the
 // emulate-then-rerender multiplexers (tmux/zellij) do. See the daemon's sendSnapshot.
 
-const promptGlyph = (rt: string): string => (rt === 'claude' ? '❯' : '›')
+const promptGlyphs = (rt: string) => rt === 'codex' ? codexPromptGlyphs : [rt === 'claude' ? '❯' : '›']
 
 /**
  * PTY composer-occupancy verdict: getCell on the model's viewport composer row (the row whose first
@@ -47,14 +48,14 @@ const promptGlyph = (rt: string): string => (rt === 'claude' ? '❯' : '›')
  * by the caller (paneLogComposerOccupied dynamic-imports @xterm).
  */
 export function composerOccupancyFromModel(term: Terminal, cols: number, rows: number, runtime: string): boolean {
-  const b = term.buffer.active, top = b.baseY, bot = b.baseY + rows, g = promptGlyph(runtime)
+  const b = term.buffer.active, top = b.baseY, bot = b.baseY + rows, g = promptGlyphs(runtime)
   let py = -1, px = -1
   for (let y = top; y < bot; y++) {
     const l = b.getLine(y); if (!l) continue
     let fx = -1
     for (let x = 0; x < cols; x++) { if ((l.getCell(x)?.getChars() || ' ').trim() !== '') { fx = x; break } }
     if (fx < 0) continue
-    if (l.getCell(fx)!.getChars() === g) { py = y; px = fx }
+    if (g.includes(l.getCell(fx)!.getChars())) { py = y; px = fx }
   }
   if (py < 0) return false
   const l = b.getLine(py)!

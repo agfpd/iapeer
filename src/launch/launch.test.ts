@@ -541,7 +541,7 @@ describe('deliveryMarkers (adapter-owned, was transport PROMPT_GLYPHS)', () => {
     expect(claudeAdapter.deliveryMarkers.ghostTextSgr).toEqual(['2', '38;5;246'])
   })
   test('codex: › glyph (not ❯) — per-runtime, no false cross-match', () => {
-    expect(codexAdapter.deliveryMarkers.promptGlyphs).toEqual(['›'])
+    expect(codexAdapter.deliveryMarkers.promptGlyphs).toEqual(['›', '»'])
     expect(codexAdapter.deliveryMarkers.promptGlyphs).not.toContain('❯')
     expect(codexAdapter.deliveryMarkers.ghostTextSgr).toEqual(['2', '38;5;246'])
   })

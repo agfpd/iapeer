@@ -195,3 +195,35 @@ describe('Codex pre-paste observation is not a send retry', () => {
     }
   })
 })
+
+describe('Codex double-arrow composer', () => {
+  const footer = '\n\n  GPT-6.3-Astra ultra · ~/Peers/fixture · Main [default]\n  ← for agents · ? for shortcuts'
+  const ready = '  Worked for 1m 6s\n\n» Ask Codex to do anything' + footer
+  test('idle → paste → own draft → submit → native acceptance', async () => {
+    const x = io()
+    x.state = async () => x.sends
+      ? { text: '» [Pasted Content ' + [...message].length + ' chars]' + footer, composerOccupied: true }
+      : { text: ready, composerOccupied: false }
+    x.landed = () => x.retries === 1
+    expect(await confirmCodexDelivery(message, x)).toEqual({ ok: true })
+    expect([x.sends, x.retries]).toEqual([1, 1])
+  })
+
+  test('refuse a draft, quote, modal, external writer and bootstrap before paste', async () => {
+    for (const text of [ready, '» quotation', '› history\n» 1. Delete' + footer, locked + '\n' + ready, 'loading\n' + ready]) {
+      const x = io()
+      x.state = async () => ({ text, composerOccupied: text === ready })
+      expect((await confirmCodexDelivery(message, x)).inputStarted).toBe(false)
+      expect([x.sends, x.retries]).toEqual([0, 0])
+    }
+  })
+
+  test('matching native queue above » still requires an empty input and history', async () => {
+    const state = { ...queued, text: queued.text.replace('›', '»') + footer }
+    expect(codexQueueCarries(state, message)).toBe(true)
+    expect(codexQueueCarries({ ...state, composerOccupied: true }, message)).toBe(false)
+    const x = io()
+    x.state = async () => state
+    expect((await confirmCodexDelivery(message, x)).acceptance).toBe('pending')
+  })
+})

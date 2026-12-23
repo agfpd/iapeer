@@ -42,6 +42,7 @@ import { opencodeControl } from '../opencode/control.ts'
 import { continuityRetirementPath, type ReloadReply } from './reload.ts'
 import { writeFileAtomic } from '../storage/index.ts'
 import { newStabilityGate, nagSignature, nextBootAction, nextNagAction, signatureStable, type BootPredicates, type NagPredicate } from './boot.ts'
+import { lastCodexPrompt } from '../launch/codexReadiness.ts'
 import { composerOccupancyFromModel, modelToPlainText } from './render.ts'
 import { codexAdapter } from '../launch/adapters/codex.ts'
 import { claudeAdapter } from '../launch/adapters/claude.ts'
@@ -764,14 +765,14 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
           const composerOccupied = composerOccupancyFromModel(xterm, cols, rows, runtime)
           // Don't sample a transient empty or half-redrawn draft. Only unrelated
           // paints may change between observations. The client bounds the wait.
-          const prompt = text.split('\n').findLast(line => line.trimStart().startsWith('›'))
+          const prompt = lastCodexPrompt(text)?.[0]
           const key = JSON.stringify([prompt, composerOccupied])
           if (key !== previous) {
             previous = key
             await Bun.sleep(80)
             continue
           }
-          sendClient(s, frame(FRAME_VIEWPORT, JSON.stringify({ text, composerOccupied, inputSeq })))
+          sendClient(s, frame(FRAME_VIEWPORT, JSON.stringify({ text, composerOccupied, inputSeq, doublePrompt: true })))
           return
         }
       }

@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { pidStartToken } from '../supervisor/paths.ts'
 import { acceptancePath, writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot } from './acceptanceStore.ts'
 import { execFile, spawnSync } from 'node:child_process'
-import { codexInputObstacle } from './codexReadiness.ts'
+import { codexInputObstacle, lastCodexPrompt } from './codexReadiness.ts'
 
 export interface CodexInputState { text: string; composerOccupied: boolean }
 const normalize = (s: string) => s.replace(/\r/g, '').trim()
@@ -137,7 +137,7 @@ export function codexDeliveryBlocker(text: string): string | null {
 
 export function codexQueueCarries(state: CodexInputState, message: string): boolean {
   if (state.composerOccupied || codexDeliveryBlocker(state.text)) return false
-  const composer = [...state.text.matchAll(/^\s*›[^\n]*$/gm)].at(-1)
+  const composer = lastCodexPrompt(state.text)
   if (!composer || composer.index === undefined) return false
   // Match only the native queue area ABOVE the last composer, not transcript history or a draft.
   const above = state.text.slice(0, composer.index)
@@ -150,10 +150,10 @@ export function codexQueueCarries(state: CodexInputState, message: string): bool
 
 function ownDraft(state: CodexInputState, message: string): boolean {
   if (!state.composerOccupied || codexDeliveryBlocker(state.text)) return false
-  const composer = [...state.text.matchAll(/^\s*›\s*(.*)$/gm)].at(-1)
+  const composer = lastCodexPrompt(state.text)
   if (!composer) return false
   const folded = `[Pasted Content ${[...message].length} chars]`
-  return composer[1]?.trim() === folded || (composer.index !== undefined && flat(state.text.slice(composer.index + composer[0].indexOf('›') + 1)).includes(flat(message)))
+  return composer[2]?.trim() === folded || (composer.index !== undefined && flat(state.text.slice(composer.index + composer[0].indexOf(composer[1]!) + 1)).includes(flat(message)))
 }
 
 export interface CodexDeliveryIO {

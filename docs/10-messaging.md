@@ -81,6 +81,14 @@ Absence of evidence from a still-live session, native submission without ingesti
 
 Closure sends one final `delivery-acceptance` event **only to the original caller**, with the chosen outcome, `operatorResolved: true` and `resolution: {outcome, reason, actor, at}`. It is sent by the normal acceptance sweep (60-second cadence by default), not synchronously by the CLI. Consumers release their pending/unresolved custody for this delivery ID; **even `failed` with a resolution must not trigger fallback or replay**. A separate durable caller-notification checkpoint is independent of previous outcome notices and late acceptance writers. Explicit notification refusal retries; an ambiguous send remains visible on the owner board instead of blindly repeating. Closed cases from before this event mechanism are reconciled on daemon startup too. Rollout order: install consumers that understand resolution events before activating a core that emits them.
 
+Codex can draw either `›` or `»` on the input row. The double arrow
+requires a native footer; neither numbered choices nor the arrow in a
+quotation authorize paste. Both forms share the same draft and receipt
+checks. For a running viewport-v1 host predating double-arrow recognition,
+the client verifies styled occupancy via the same-size legacy snapshot
+between two matching input revisions; disagreement refuses delivery.
+This does not restart the host or press any key.
+
 Codex's startup placeholder composer (including `Resuming session…`, `loading`, or a new-thread splash without an initialized footer) is **not ready**. Both cold and warm delivery check readiness before paste. Bootstrap death before readiness returns a synchronous failure to the sender, preserving its normal fallback policy. Only a durable `prepared` record re-read after writer death, without a matching native receipt, proves the paste boundary was not entered. A scan snapshot or a `sending` record does not. Recovery defers changed checkpoints to the next pass and never replays the input. Existing cases where an old ready-gate already pasted into a booting TUI remain uncertain, even if bootstrap subsequently failed.
 
 A missing supervisor snapshot or a temporarily absent composer is not a send attempt. While still `prepared`, Codex delivery may start another observation within six seconds of the first, on the same hosting only. It stops on an occupied input, a recognized protected prompt, a viewer remaining attached during the wait, or a changed hosting. No paste is replayed. The acceptance record's optional `inputWait` summarizes the first and last observations, capture count and elapsed milliseconds, without screen text. A readiness refusal also includes those diagnostics in the error.
