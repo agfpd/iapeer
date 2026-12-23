@@ -41,7 +41,16 @@ new submission targets.
   terminals (no external client) can be evicted oldest completion first.
   A lost reply cannot authorize eviction. A missing old v1 UUID is fenced;
   no new UUID-only admissions. No independent replay for MCP/fleet.
-* Only the head can run. A native uncertainty holds subsequent work.
+* Only the earliest queued/sending item per destination can run. A held
+  composer stays in that FIFO. **Review is separate custody**, not a
+  scheduling barrier, including pre-upgrade and worker-lost reviews. Poll
+  them independently; admit later inputs in order. Never release, renumber
+  or resubmit a review. Older v2 workers will block again on rollback.
+  A positive pre-input refusal permits one re-selection under the same
+  requestId and sequence, preserving all hosting constraints. No retry on
+  an ambiguous boundary. A review runtime denotes the attempted endpoint,
+  not the recipient of a separate failover state-review (docs/23).
+  Operator notices contain references, not instructions to repeat work.
   Operator-only adjudication after independent verification:
   `iapeer resolve-submission ID --outcome delivered|cancelled`.
   Neither action sends anything. No deadline authorizes replay.
@@ -99,14 +108,30 @@ From a local operator terminal outside a peer environment:
 2. `sending` covers the claim through the result write. Never resolve
    a running send. For `review`, compare deliveryId with native user
    input, the exact session, `iapeer delivery list` and the sender's
-   outbox. A late matching positive Codex acceptance can release the
-   head automatically; an ACK, missing record or timestamp cannot.
+   outbox. A late matching positive Codex acceptance can settle the
+   review automatically. For new unconfirmed Claude inputs with a unique
+   task marker, the worker also compares the stored SHA-256 of the actual
+   first input (including the launch seed, never reconstructed from a later
+   profile) or warm envelope against complete native user or queued-command
+   inputs. Only CR, outer whitespace, the final task-marker line break
+   before the closing msg tag, and one complete native pasted_content
+   wrapper are normalized. The probe checks 1 MiB tails of two recent
+   transcripts. No inference from a timestamp, an ACK, absent evidence or
+   a legacy review without a binding. A separate state-review is not a receipt.
+   The worker cycles reviews independently, one per tick. Unsettled cases
+   appear on the operator board as submission-review (native-pending has
+   a two-minute grace from admission). One alert per outstanding ID per
+   worker lifetime, not renewed on board expiry. Check current status
+   before acting; the durable list outlives the notice.
+   Retry is recorded as queued/retry-before-input, then review/refused-before-input
+   if refused again. Worker metadata does not change the admission digest,
+   pin, watermark or release obligations.
    If a separate native acceptance case remains open, adjudicate that
    case too using the normal delivery procedure. If evidence is
    inconclusive, **keep review**. If proven received, use
    `iapeer resolve-submission ID --outcome delivered`; to deliberately
    abandon the item use `--outcome cancelled`. Both clear the body,
-   retain the decision and release the tail without a resend. An
+   retain the decision and do not affect the live FIFO. An
    explicitly authorized new send is a different request.
 3. The registered daemon polls the durable head. First it revalidates
    registry and routing, then uses normal continuity, wake, native
@@ -153,5 +178,5 @@ compiles two distinct **fixture** versions locally, swaps in a temporary
 root, uses a real daemon, MCP, fleet, CLI, supervisors and a byte-reading
 fake Codex. It injects installation source and daemon cycling instead of
 npm/launchd. It checks receipt order in native history, not HTTP response
-order. It also withholds one receipt and checks that a restart cannot
-repeat it or advance its tail. This is not a live launchd activation test.
+order. It also withholds one receipt and checks that after restart the
+uncertain input is not repeated but its successor is delivered. This is not a live launchd activation test.

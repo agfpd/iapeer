@@ -49,6 +49,9 @@ export function sequence(id: string) {
   const m = /^v2:([1-9][0-9]{0,15}):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.exec(id)
   return m && Number.isSafeInteger(+m[1]!) ? +m[1]! : 0
 }
+// Keep admission pressure and operator visibility inclusive of reviews.
+// Only dispatch (including immediate-send ordering) uses this predicate.
+const activeLane = "body IS NOT NULL AND state IN ('queued','sending')"
 const capacity = (requestId: string): Receipt => ({ requestId, state: 'retryable', reason: 'capacity' })
 
 export class SubmissionStore {
@@ -275,7 +278,7 @@ export class SubmissionStore {
   }
   depth(target: string) {
     return (
-      this.db.query('SELECT count(*) AS n FROM requests WHERE target=? AND body IS NOT NULL').get(target) as {
+      this.db.query(`SELECT count(*) AS n FROM requests WHERE target=? AND ${activeLane}`).get(target) as {
         n: number
       }
     ).n
@@ -284,7 +287,7 @@ export class SubmissionStore {
     return this.db
       .query(
         `SELECT requestId,target,created,body,held,runtime,holdToken FROM requests WHERE body IS NOT NULL AND state='queued'
-      AND seq IN (SELECT min(seq) FROM requests WHERE body IS NOT NULL GROUP BY target) ORDER BY seq`,
+      AND seq IN (SELECT min(seq) FROM requests WHERE ${activeLane} GROUP BY target) ORDER BY seq`,
       )
       .all() as Job[]
   }
@@ -292,7 +295,16 @@ export class SubmissionStore {
     return !!this.db.run(
       `UPDATE requests SET state='sending' WHERE requestId=? AND state='queued'
       AND EXISTS(SELECT 1 FROM workerControl WHERE worker=? AND pause='')
-      AND NOT EXISTS(SELECT 1 FROM requests old WHERE old.target=requests.target AND old.body IS NOT NULL AND old.seq<requests.seq)`,
+      AND NOT EXISTS(SELECT 1 FROM requests old WHERE old.target=requests.target AND ${activeLane} AND old.seq<requests.seq)`,
+      [id, worker],
+    ).changes
+  }
+  retryBeforeInput(worker: string, id: string) {
+    // Worker metadata only; the original admission digest is never changed.
+    return !!this.db.run(
+      `UPDATE requests SET state='queued',reason='retry-before-input',body=json_set(body,'$.retried',1)
+       WHERE requestId=? AND state='sending' AND json_extract(body,'$.retried') IS NULL
+       AND EXISTS(SELECT 1 FROM workerControl WHERE worker=?)`,
       [id, worker],
     ).changes
   }
@@ -317,15 +329,27 @@ export class SubmissionStore {
     reason?: string,
     runtime?: string,
     deliveryId?: string,
+    nativeHash?: string,
   ) {
+    if (nativeHash && !/^[a-f0-9]{64}$/.test(nativeHash)) throw Error('invalid native hash')
     if ([reason, runtime, deliveryId].some((v) => v && Buffer.byteLength(v) > 128))
       throw Error('invalid result metadata')
     if (
       !this.db.run(
         `UPDATE requests SET state=?,reason=?,runtime=?,deliveryId=?,
-      holdToken=NULL,body=CASE WHEN ?='delivered' THEN NULL ELSE body END
+      holdToken=NULL,body=CASE WHEN ?='delivered' THEN NULL WHEN ? IS NOT NULL THEN json_set(body,'$.nativeHash',?) ELSE body END
       WHERE requestId=? AND state='sending' AND EXISTS(SELECT 1 FROM workerControl WHERE worker=?)`,
-        [state, reason ?? null, runtime ?? null, deliveryId ?? null, state, id, worker],
+        [
+          state,
+          reason ?? null,
+          runtime ?? null,
+          deliveryId ?? null,
+          state,
+          nativeHash ?? null,
+          nativeHash ?? null,
+          id,
+          worker,
+        ],
       ).changes
     )
       throw Error('stale submission claim')
@@ -343,13 +367,29 @@ export class SubmissionStore {
     }[]
     return claims.filter((row) => !running.has(row.requestId))
   }
-  pendingProofs() {
+  reviewIds() {
+    return (
+      this.db.query("SELECT requestId FROM requests WHERE state='review' AND body IS NOT NULL ORDER BY seq").all() as {
+        requestId: string
+      }[]
+    ).map((r) => r.requestId)
+  }
+  review(id: string) {
     return this.db
       .query(
-        `SELECT requestId,deliveryId,target,runtime FROM requests
-      WHERE body IS NOT NULL AND state='review' AND reason='native-pending' AND deliveryId IS NOT NULL`,
+        `SELECT requestId,target,created,runtime,reason,deliveryId,body FROM requests
+       WHERE requestId=? AND state='review' AND body IS NOT NULL`,
       )
-      .all() as { requestId: string; deliveryId: string; target: string; runtime: string }[]
+      .get(id) as
+      | (Pick<Job, 'requestId' | 'target' | 'created' | 'runtime' | 'body'> & { reason: string; deliveryId?: string })
+      | null
+  }
+  resolveNativeHash(id: string, hash: string) {
+    return !!this.db.run(
+      `UPDATE requests SET state='delivered',body=NULL,reason=NULL WHERE requestId=? AND state='review'
+       AND runtime='claude' AND reason='native-unconfirmed' AND json_extract(body,'$.nativeHash')=?`,
+      [id, hash],
+    ).changes
   }
   resolve(id: string, state: 'delivered' | 'cancelled', proof?: string) {
     return !!this.db.run(

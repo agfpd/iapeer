@@ -320,7 +320,7 @@ export const launch: LaunchFn = async (
         // «live» by delivery, and swallowed a message with a false ok. Gone, the ledger redelivers its
         // entries to the next session.
         killPtyHost(identity, env, { reason: 'launch-never-ready' })
-        return fail(identity, 'never-became-ready (hosted: supervisor input surface not ready)')
+        return { ...fail(identity, 'never-became-ready (hosted: supervisor input surface not ready)'), inputStarted: false }
       }
       if (firstMessage.trim() && cfg.beforeFirstInput) {
         try { cfg.beforeFirstInput() }
@@ -353,7 +353,7 @@ export const launch: LaunchFn = async (
         { env },
       )
       const d = await deliverHosted(identity, firstMessage, env, cfg.deliveryOrigin, cfg.notifierGuard)
-      if (!d.ok) return fail(identity, `hosted deliver failed: ${d.error}`)
+      if (!d.ok) return { ...fail(identity, `hosted deliver failed: ${d.error}`), inputStarted: d.inputStarted }
       if (d.acceptance === 'pending') return { ...ready(identity), acceptance: 'pending', deliveryId: d.deliveryId }
       // Native acceptance already proves this input. A second mtime gate can only turn an
       // accepted task into a false refusal (short turn/re-save race), causing a duplicate.
@@ -369,7 +369,7 @@ export const launch: LaunchFn = async (
     }
     // pty-only: no tmux fallback — a failed host bringup fails the launch (loud, not silent).
     appendLifecycleEvent(cfg.exitLogDir, { ev: 'pty-host-failed', identity, reason: host.error }, { env })
-    return fail(identity, `pty host bringup failed: ${host.error ?? 'unknown error'}`)
+    return { ...fail(identity, `pty host bringup failed: ${host.error ?? 'unknown error'}`), inputStarted: false }
   }
   return fail(identity, `unsupported adapter kind "${adapter.kind}"`)
 }

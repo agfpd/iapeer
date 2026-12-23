@@ -1019,6 +1019,7 @@ export function composeFirstMessage(cwd: string, task: string, fresh: boolean, s
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface WakeArgs {
+  captureClaudeInput?: (input: string) => void
   assessmentResume?: { ref: string; valid: () => boolean }
   workInput?: boolean
   continuityId?: string
@@ -1053,6 +1054,8 @@ export interface WakeArgs {
 }
 
 export interface WakeResult {
+  /** Positive refusal before native input, never inferred from an error string. */
+  inputStarted?: false
   opencodeInput?: OpencodeInputRef
   inputUncertain?: true
   inputHosting?: string
@@ -1421,6 +1424,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
         parkSubmission = next
       }
     }
+    if (runtime === 'claude') args.captureClaudeInput?.(firstMessage)
     const result = await launch(spec, adapter, firstMessage, launchCfg)
     if (reloadResumeRef && isStopped(cfg, identity) && !isLaunchdManaged(args.personality, env)) {
       killPtyHost(identity, env, { reason: 'stop-during-capability-reload' }, cfg.supervisorRunDir ?? hostRunDir(env))
@@ -1468,7 +1472,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
         // (No claim needed — there is no .session for a concurrent pass to race on.)
         recordDeath(cfg, identity, Date.now())
       }
-      return { status: 'FAILED', woke: false, runtime, reason: result.reason }
+      return { status: 'FAILED', woke: false, runtime, reason: result.reason, inputStarted: result.inputStarted }
     }
     const parkUnknown = !!parkSubmission && !!result.inputUncertain
     if (parkUnknown) {

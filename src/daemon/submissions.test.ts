@@ -64,7 +64,7 @@ test('unknown claim becomes review, no blind replay, other lane independent, rel
     const second = db.register('0.4.184')
     expect(db.status(owner, a)).toMatchObject({ state: 'review', reason: 'worker-lost' })
     expect(db.claim(second, a)).toBe(false)
-    expect(db.claim(second, b)).toBe(false)
+    expect(db.claim(second, b)).toBe(true)
     expect(db.claim(first, c)).toBe(false)
     expect(db.claim(second, c)).toBe(true)
     db.finish(second, c, 'review', 'native-pending', 'codex', 'uuid')
@@ -72,7 +72,7 @@ test('unknown claim becomes review, no blind replay, other lane independent, rel
     expect(db.resolve(c, 'delivered', 'uuid')).toBe(true)
     expect(db.resolve(a, 'cancelled')).toBe(true)
     expect(db.resolve(a, 'delivered')).toBe(false)
-    expect(db.claim(second, b)).toBe(true)
+    expect(db.claim(second, b)).toBe(false)
   }))
 
 test('update barrier owns entire route and paste; admissions during swap stay ordered, stale worker fenced', () =>
@@ -144,4 +144,39 @@ test('timeout aborts before mutation, failed replacement stays fenced; legacy ov
     expect(() => db.resumeVerified('other')).toThrow()
     db.resumeVerified('bad')
     expect(db.ready()).toBe(true)
+  }))
+
+test('legacy review releases only scheduling; holds, claims, pins and retry budget survive restart', () =>
+  fixture(async (db, env, dir) => {
+    const w = db.register('0.4.187')
+    db.admit(owner, a, body('uncertain'))
+    expect(db.claim(w, a)).toBe(true)
+    db.finish(w, a, 'review', 'native-unconfirmed', 'claude')
+    expect(db.depth('one')).toBe(0)
+    db.admit(owner, b, body('draft'))
+    db.admit(owner, c, body('last'))
+    expect(db.claim(w, b)).toBe(true)
+    expect(db.claim(w, c)).toBe(false)
+    db.hold(w, b, 'codex', 'original')
+    expect(db.claim(w, b)).toBe(true)
+    expect(db.retryBeforeInput(w, b)).toBe(true)
+    db.unregister(w)
+    const next = new SubmissionStore(dir)
+    try {
+      const worker = next.register('candidate')
+      expect(next.depth('one')).toBe(2)
+      expect(next.heads()).toMatchObject([{ requestId: b, held: 1, runtime: 'codex', holdToken: 'original' }])
+      expect(next.claim(worker, c)).toBe(false)
+      expect(next.claim(worker, b)).toBe(true)
+      expect(next.retryBeforeInput(worker, b)).toBe(false)
+      next.finish(worker, b, 'review', 'refused-before-input')
+      expect(next.admit(owner, b, body('draft')).state).toBe('review')
+      expect(next.claim(worker, c)).toBe(true)
+      next.finish(worker, c, 'delivered')
+      expect(next.release(owner, a).state).toBe('review')
+      expect(next.outstanding().map((r: any) => r.requestId)).toEqual([a, b])
+      expect(next.maxAccepted(owner)).toBe(3)
+    } finally {
+      next.close()
+    }
   }))

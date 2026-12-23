@@ -157,7 +157,7 @@ const DAEMON_MAIN_PATH = fileURLToPath(import.meta.url)
 export function makeWakeFn(cfg: LifecycleConfig, env: NodeJS.ProcessEnv): WakeFn {
   return (req: WakeRequest): Promise<WakeOutcome> =>
     wakeOrSpawn(
-      { personality: req.personality, runtime: req.runtime, topic: req.topic, task: req.task, notifierGuard: req.notifierGuard, deliveryOrigin: req.deliveryOrigin, workInput: req.workInput,
+      { personality: req.personality, runtime: req.runtime, topic: req.topic, task: req.task, captureClaudeInput: req.captureClaudeInput, notifierGuard: req.notifierGuard, deliveryOrigin: req.deliveryOrigin, workInput: req.workInput,
         ...(req.continueWork ? { continueWork: true } : {}), ...(req.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) },
       { cfg, env },
     )
@@ -511,6 +511,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
   const ephemeral = makeEphemeralRouteDeps(cfg, env)
   const continuityGate = makeContinuityGate(cfg, env)
   const noteInflight = makeNoteInflight(cfg)
+  const board = new NoticeBoard({ logDir: cfg.eventLogDir, env })
   const fifo = submissions(cfg, env, {
     continuityGate, wake: makeWakeFn(cfg, env), noteLiveTopic,
     noteInflight: makeNoteInflight(cfg, true),
@@ -523,7 +524,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
       message: `Queued input to ${target} requires review (${id}). Do not resend; check native acceptance first.`,
     }, { env, coreNotice: true, noteLiveTopic })
     appendDeliveryEvent(cfg.eventLogDir, { ev: 'submission-review-notice', requestId: id, ok: String(r.ok) })
-  })
+  }, board)
   const composerQueue = fifo.queue
   const stopCapabilityReloads = startCapabilityReloads(cfg, env)
   // Notice board (docs/19) — ONE instance shared by the mute-watch (raises) and the
@@ -537,7 +538,6 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
     const stamped = await backfillHostReadyOnce(env)
     if (stamped) appendLifecycleEvent(cfg.eventLogDir, { ev: 'ready-backfill', count: stamped.length }, { env })
   } catch { /* best-effort */ }
-  const board = new NoticeBoard({ logDir: cfg.eventLogDir, env })
   const refreshNotices = () => {
     try { projectNotifier(cfg,board) } catch { /* retain last confirmed snapshot; retry independently */ }
   }

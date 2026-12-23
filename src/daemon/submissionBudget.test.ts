@@ -78,7 +78,7 @@ test(
         expect(other.release('another', lost).reason).toBe('unknown-id')
         expect(other.status(owner, disputed).state).toBe('review')
         expect(other.status('web-one', pinned).state).toBe('queued')
-        expect(other.heads()).toHaveLength(0)
+        expect(other.heads().map((r) => r.requestId)).toEqual([pinned])
         expect(other.resolve(disputed, 'cancelled')).toBe(true)
         expect(other.heads().map((r) => r.requestId)).toEqual([pinned])
         console.log({
@@ -111,6 +111,8 @@ test('capacity refuses before publication; all admitted work can hold, review, s
         expect(db.maxAccepted(owner)).toBe(ids.length)
         expect(db.admitLocal('web-one', body('one', 'x'.repeat(16000))).state).toBe('retryable')
         for (const i of ids) {
+          expect(db.claim(w, i)).toBe(true)
+          expect(db.retryBeforeInput(w, i)).toBe(true)
           expect(db.claim(w, i)).toBe(true)
           db.hold(w, i, 'codex', 't'.repeat(128))
           expect(db.claim(w, i)).toBe(true)

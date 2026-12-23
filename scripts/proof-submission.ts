@@ -168,7 +168,7 @@ process.stdin.on('data',b=>{
  const text=buffer.slice(6,-7);buffer=''
  turn=/probe-([A-Z])/.exec(text)[1]
  log('paste+CR:'+turn)
- if(fs.existsSync('hide'))return
+ if(turn==='I' && fs.existsSync('hide'))return
  event('task_started')
  row('response_item',{type:'message',role:'user',content:[{type:'input_text',text}]})
  event('item_completed',{item:{type:'UserMessage',content:[{type:'text',text}]}})
@@ -430,14 +430,14 @@ try {
     assert.equal((await telegram(['submission', ids.get('H'), '--store-id', protocol.storeId])).state, 'delivered')
     writeFileSync(path('canary/hide'), '')
     await submit('I')
-    await submit('J')
     await until(() => db.outstanding().some((r: any) => r.state === 'review'), 25000)
     await stopDaemon()
     await start(184)
-    await Bun.sleep(1200)
-    assert.equal(order(), prefix + 'GHI')
+    await submit('J')
+    await until(() => !db.depth('canary'), 15000)
+    assert.equal(order(), prefix + 'GHIJ')
     assert.equal((await submit('I')).state, 'review')
-    assert.equal((await submit('J')).state, 'queued')
+    assert.equal((await submit('J')).state, 'delivered')
     assert.equal(token('active'), active)
     assert.equal(token('canary'), old)
     assert.equal(events('active').includes('done:A'), false)
@@ -446,8 +446,8 @@ try {
       .split('\n')
       .map((l) => /probe-([A-Z])/.exec(JSON.parse(l).text)?.[1])
       .join('')
-    assert.equal(received, 'A' + prefix + 'GH')
-    console.log('PASS: native history', received, 'held unknown I without retry, J blocked')
+    assert.equal(received, 'A' + prefix + 'GHJ')
+    console.log('PASS: native history', received, 'retained unknown I without retry, J delivered after restart')
     db.close()
   }
 } finally {

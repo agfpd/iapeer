@@ -515,3 +515,15 @@ describe('deliverWarm — presentation render gating by target runtime', () => {
     expect(got()).toBe(wire)
   })
 })
+
+test('only positive pre-paste refusal can authorize a submission retry', async () => {
+  let refusals = 0
+  for (const inputStarted of [undefined, false] as const) {
+    const result = await deliverWarm({ ...hostedTarget, runtime: 'codex', address: 'codex-ptyx' }, 'test', '/peer', {
+      deliverHosted: async () => ({ ok: false, inputStarted, error: 'same failure' }),
+      refusedBeforeInput: () => { refusals++ },
+    })
+    expect(result.ok).toBe(false)
+    expect(refusals).toBe(inputStarted === false ? 1 : 0)
+  }
+})

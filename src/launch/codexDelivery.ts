@@ -247,7 +247,7 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
     const initiallyAttached = attached()
     const safeInput = () => sameHost() && (!attached() || (initiallyAttached && !record?.inputWait))
     const home = spec.env?.CODEX_HOME || env.CODEX_HOME || (spec.env?.HOME || env.HOME ? join(spec.env?.HOME || env.HOME, '.codex') : undefined)
-    if (!home || typeof spec.cwd !== 'string') return { ok: false, error: 'Codex receipt paths unavailable' }
+    if (!home || typeof spec.cwd !== 'string') return { ok: false, inputStarted: false, error: 'Codex receipt paths unavailable' }
     // On the first native submit use the router's original delivery ID. On a
     // redispatch an existing native receipt must never be overwritten.
     const original = deliveryOrigin?.deliveryId
@@ -309,13 +309,13 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
       if (record.status === 'prepared') {
         record.status = 'rejected'; record.managed = false; record.reason = `failed before paste: ${String(e)}`
         try { writeAcceptance(runDir, record) } catch { /* durable prepared checkpoint proves no paste */ }
-        return { ok: false, deliveryId: record.id, error: record.reason }
+        return { ok: false, inputStarted: false, deliveryId: record.id, error: record.reason }
       }
       record.status = 'pending'; record.managed = true
       record.reason = `Codex acceptance pending: ${String(e)}`; record.updatedAt = Date.now()
       try { writeAcceptance(runDir, record) } catch { /* sending recovery escalates even if this writer stays alive */ }
       return { ok: true, acceptance: 'pending', deliveryId: record.id, error: record.reason }
     }
-    return { ok: false, error: `Codex acceptance check failed before send: ${String(e)}` }
+    return { ok: false, ...(!record || record.status === 'prepared' ? { inputStarted: false as const } : {}), error: `Codex acceptance check failed before send: ${String(e)}` }
   }
 }

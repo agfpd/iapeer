@@ -332,6 +332,7 @@ function launchdReviveGraceMs(): number {
  *  message-specific transcript confirm; tests inject a fake host-deliver + a synthetic landed-confirm,
  *  so the deliver path is covered with no live daemon. Omitting all fields = pure production. */
 export interface WarmDeliverSeam {
+  refusedBeforeInput?: () => void
   notifierGuard?: () => boolean
   deliveryOrigin?: DeliveryOrigin
   /** Deliver to the hosted session over its socket. Default: the real `deliverHosted` (Ф0a leaf). */
@@ -456,6 +457,7 @@ async function deliverViaHost(
   const send = seam.deliverHosted ?? ((identity: string, msg: string) => deliverHosted(identity, msg, env, seam.deliveryOrigin, seam.notifierGuard))
   const sent = await send(target.address, envelope)
   if (!sent.ok) {
+    if (sent.inputStarted === false) seam.refusedBeforeInput?.()
     if (target.runtime === 'notifier' && envelope.startsWith('<iap inline="') && sent.inputStarted !== false) {
       return err(`notifier transport failed after possible paste: ${sent.error ?? 'unknown error'}; do not replay`)
     }
@@ -1519,6 +1521,7 @@ export interface RouteResult {
 // lifecycle; the daemon wires lifecycle.wakeOrSpawn as this contract — §2). H4
 // (don't wake launchd peers) and the wake-runtime choice live inside the impl.
 export interface WakeRequest {
+  captureClaudeInput?: (input: string) => void
   notifierGuard?: () => boolean
   deliveryOrigin?: DeliveryOrigin
   personality: string
@@ -1534,6 +1537,8 @@ export interface WakeRequest {
   workInput?: boolean
 }
 export interface WakeOutcome {
+  /** Positive refusal before native input, never inferred from an error string. */
+  inputStarted?: false
   opencodeInput?: OpencodeInputRef
   inputUncertain?: true
   inputHosting?: string
@@ -1629,7 +1634,7 @@ type AgentRuntimeSelection = { runtime?: string; eligible: boolean; guard?: () =
 
 export interface RouteDeps {
   /** Owned by the durable FIFO: replay only an unstarted job; never wake a replacement for a pinned job. */
-  submission?: { runtime?: string; sentAt?: string }
+  submission?: { runtime?: string; sentAt?: string; refusedBeforeInput?: () => void; captureClaudeInput?: (input: string) => void }
   /** MCP-only optional receipt. Never applied to queued or stored envelopes. */
   prepareNotifier?: (role: string, wire: string) => string
   /** Cross-process custody gate for a normal agent endpoint. */
@@ -2172,10 +2177,16 @@ async function routeSendInner(
   const explicitRuntime = runtime && caller.runtime !== 'core' && !deps.failoverRetry
   let failoverEligible = !!deps.failoverRetry
   let validateSelection: (() => boolean) | undefined
-  const staleSelection = () => err('Codex recovery evidence or route changed; message NOT delivered')
+  const staleSelection = () => {
+    deps.submission?.refusedBeforeInput?.()
+    return err('Codex recovery evidence or route changed; message NOT delivered')
+  }
   if (deps.selectAgentRuntime && !deps.coreNotice && !deps.wakeContinueWork && !deps.isLaunchdManaged?.(personality)) {
     const selected = await deps.selectAgentRuntime(peer, runtime, caller)
-    if (!selected.ok) return selected
+    if (!selected.ok) {
+      deps.submission?.refusedBeforeInput?.()
+      return selected
+    }
     runtime = selected.value.runtime
     validateSelection = selected.value.guard
     failoverEligible ||= selected.value.eligible
@@ -2272,8 +2283,15 @@ async function routeSendInner(
   }
 
   const workInput = deps.deliveryOrigin?.origin !== 'notifier.monitor' && caller.runtime !== 'core' && !deps.coreNotice && !deps.wakeContinueWork
-  const route = () => deliverRouted(peer)
-  return deps.continuityGate ? deps.continuityGate(buildProcessAddress(runtime ?? peer.runtime, personality), workInput, route, caller.personality !== personality, topic) : route()
+  if (!deps.continuityGate) return deliverRouted(peer)
+  let entered = false
+  const result = await deps.continuityGate(buildProcessAddress(runtime ?? peer.runtime, personality), workInput, () => {
+    entered = true
+    return deliverRouted(peer)
+  }, caller.personality !== personality, topic)
+  // The gate may refuse before routing, or propagate an error *after* a paste.
+  if (!entered && !result.ok) deps.submission?.refusedBeforeInput?.()
+  return result
 
   async function deliverRouted(peer: PeerRecord): Promise<Result<RouteResult>> {
     const nativeWindowStartMs = Date.now()
@@ -2300,7 +2318,7 @@ async function routeSendInner(
         target.value,
         target.value.runtime === 'notifier' ? deps.prepareNotifier?.(personality, envelope) ?? envelope : envelope,
         peer.cwd,
-        { notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin, ...(deps.noteInflight ? { allowUnconfirmed: true, onUnconfirmed: () => (unconfirmed = true) } : {}) },
+        { refusedBeforeInput: deps.submission?.refusedBeforeInput, notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin, ...(deps.noteInflight ? { allowUnconfirmed: true, onUnconfirmed: () => (unconfirmed = true) } : {}) },
         env,
       )
       if (!delivered.ok) return delivered
@@ -2365,9 +2383,12 @@ async function routeSendInner(
           `(restart window outlasted the grace?) — message NOT delivered; retry`,
       )
     }
-    const woke = await deps.wake({ personality, runtime, topic, task: envelope, notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin, workInput, ...(deps.wakeContinueWork ? { continueWork: true } : {}),
+    const woke = await deps.wake({ personality, runtime, topic, task: envelope,
+      ...(failoverTaskId && deps.submission?.captureClaudeInput ? { captureClaudeInput: deps.submission.captureClaudeInput } : {}),
+      notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin, workInput, ...(deps.wakeContinueWork ? { continueWork: true } : {}),
       ...(caller.runtime === 'core' ? { suppressInitialPrompt: true } : {}) })
     if (woke.status === 'FAILED') {
+      if (!woke.stopped && woke.inputStarted === false) deps.submission?.refusedBeforeInput?.()
       // C1 — a durably STOPPED peer is a deliberate halt, not a transient miss:
       // surface the explicit "stopped" reason (no "offline and wake failed" wrapping).
       if (woke.stopped) return err(woke.reason ?? `peer "${personality}" is stopped and not accepting messages`)
@@ -2405,7 +2426,7 @@ async function routeSendInner(
       const queued = deps.deliveryOrigin?.origin === 'notifier.monitor' ? undefined : await deps.composerQueue?.tryEnqueue({ caller, peer, target: live.value, envelope, topic, sentAt, inflight: inflightInfo, validateSelection })
       if (queued) return queued
       if (validateSelection && !validateSelection()) return staleSelection()
-      const delivered = await deliverWarm(live.value, envelope, peer.cwd, { notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin }, env)
+      const delivered = await deliverWarm(live.value, envelope, peer.cwd, { refusedBeforeInput: deps.submission?.refusedBeforeInput, notifierGuard: deps.notifierGuard, deliveryOrigin: deps.deliveryOrigin }, env)
       if (!delivered.ok) return delivered
       noteTopic(deps, live.value.address, topic)
       noteInflight(deps, live.value, peer.cwd, { ...inflightInfo, nativeWindowStartMs, nativeDeliveryId: delivered.value?.deliveryId, opencodeInput: delivered.value?.opencodeInput,

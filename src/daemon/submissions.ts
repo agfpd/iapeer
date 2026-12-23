@@ -19,17 +19,20 @@ import {
   type ComposerQueueRouteDeps,
   type RouteDeps,
 } from '../transport/index.ts'
+import { lateClaudeInput, nativeHash } from './submissionReview.ts'
+import type { NoticeBoard } from './notices.ts'
 import { appendDeliveryEvent } from './deliverylog.ts'
 import { SubmissionStore, type Job, type Payload } from './submissionStore.ts'
 
 /** Single consumer across both kinds of admission. Claim BEFORE any possible
- * paste. Only an explicit pre-paste composer hold can put a claim back. */
+ * paste. Only a composer hold or proven pre-input refusal can put a claim back. */
 export function submissions(
   cfg: LifecycleConfig,
   env: NodeJS.ProcessEnv,
   deps: RouteDeps,
   onDelivered: (caller: ResolvedCaller) => void,
   notifyReview: (caller: ResolvedCaller, target: string, id: string) => Promise<void>,
+  board?: Pick<NoticeBoard, 'raise'>,
 ) {
   const store = new SubmissionStore(cfg.stateDir)
   let worker = ''
@@ -130,8 +133,9 @@ export function submissions(
     if (!store.claim(worker, job.requestId)) return
     const { requestId: id, target } = job
     let notify: ResolvedCaller | undefined
+    let hash: string | undefined
     const finish = (state: 'review' | 'delivered', reason?: string, runtime?: string, proof?: string) => {
-      store.finish(worker, id, state, reason, runtime, proof)
+      store.finish(worker, id, state, reason, runtime, proof, reason === 'native-unconfirmed' ? hash : undefined)
       report(id, target, state, reason, proof)
       if (state === 'review' && notify && reason !== 'native-pending') {
         const leave = queue.enter?.()
@@ -169,13 +173,30 @@ export function submissions(
       // the same message-specific evidence as warm delivery.
       const baseline = peer.runtimes.includes('claude') ? compactDoneBaseline('claude', peer.cwd, { env }) : undefined
       let rendered = ''
+      let refused = false
       let routeReason = 'route-unconfirmed'
       const result = await routeSend(caller, p.input, {
         ...deps,
         env,
-        submission: { runtime: pin?.runtime, sentAt: p.pinned?.sentAt ?? formatSentAt(new Date(job.created)) },
+        submission: {
+          captureClaudeInput: (input) => {
+            hash = nativeHash(input)
+          },
+          refusedBeforeInput: () => {
+            refused = true
+          },
+          runtime: pin?.runtime,
+          sentAt: p.pinned?.sentAt ?? formatSentAt(new Date(job.created)),
+        },
         noteInflight: (note) => {
           rendered = note.rendered
+          if (
+            !hash &&
+            note.runtime === 'claude' &&
+            note.failoverTaskId &&
+            rendered.includes(`[iapeer taskId=${note.failoverTaskId}]`)
+          )
+            hash = nativeHash(rendered)
           deps.noteInflight?.(note)
         },
         failoverTaskId: p.pinned?.taskId,
@@ -195,7 +216,11 @@ export function submissions(
         },
       })
       if (held) return store.hold(worker, id, held.runtime, held.token)
-      if (!result.ok) return finish('review', routeReason)
+      if (!result.ok) {
+        if (refused && store.retryBeforeInput(worker, id)) return report(id, target, 'queued', 'retry-before-input')
+        if (!refused && hash) return finish('review', 'native-unconfirmed', 'claude')
+        return finish('review', refused ? 'refused-before-input' : routeReason, pin?.runtime)
+      }
       const {
         delivered_to: { runtime },
         deliveryId,
@@ -211,7 +236,9 @@ export function submissions(
         !['claude', 'opencode'].includes(runtime) ||
         (runtime === 'claude' &&
           result.value.woke &&
-          (!baseline || !rendered || !transcriptCarriesEnvelope(baseline, rendered, { env })))
+          (hash
+            ? !lateClaudeInput(peer.cwd, job.created, hash, env)
+            : !baseline || !rendered || !transcriptCarriesEnvelope(baseline, rendered, { env })))
       ) {
         return finish('review', 'native-unconfirmed', runtime, deliveryId)
       }
@@ -226,6 +253,57 @@ export function submissions(
     }
   }
 
+  // One bounded evidence check per tick, round-robin; an unreadable review
+  // cannot delay claims or monopolise reconciliation after restart.
+  let resumeChecks = 0
+  let pending: string[] = []
+  const announced = new Set<string>()
+  function reconcile() {
+    if (!pending.length) {
+      if (Date.now() < resumeChecks) return
+      // Snapshot IDs only: sustained admission must not grow the scan or
+      // starve early rows. Board TTL expiration isn't a new occurrence.
+      pending = store.reviewIds().reverse()
+      const live = new Set(pending)
+      for (const id of announced) if (!live.has(id)) announced.delete(id)
+      resumeChecks = Date.now() + 5000
+    }
+    const id = pending.pop()
+    if (!id) return
+    const row = store.review(id)
+    if (!row) return
+    const { requestId, target, runtime, reason, deliveryId, created } = row
+    if (
+      runtime === 'codex' &&
+      reason === 'native-pending' &&
+      deliveryId &&
+      proven(target, runtime, deliveryId) &&
+      store.resolve(requestId, 'delivered', deliveryId)
+    )
+      return report(requestId, target, 'delivered', 'native-reconciled', deliveryId)
+    const payload: Payload & { nativeHash?: string } = JSON.parse(row.body)
+    if (
+      runtime === 'claude' &&
+      reason === 'native-unconfirmed' &&
+      payload.nativeHash &&
+      lateClaudeInput(payload.cwd, created, payload.nativeHash, env) &&
+      store.resolveNativeHash(requestId, payload.nativeHash)
+    )
+      return report(requestId, target, 'delivered', 'native-reconciled')
+    if (reason === 'native-pending' && Date.now() - created < 120000) return
+    if (announced.has(requestId)) return
+    board?.raise({
+      kind: 'submission-review',
+      audience: 'operator',
+      personality: target,
+      runtime: runtime ?? payload.input.runtime ?? 'unknown',
+      errorType: requestId,
+      eventAtMs: created,
+      content: `Review ${requestId} (${reason}) for ${target}${deliveryId ? ' deliveryId=' + deliveryId : ''}. Check native input and failover evidence. Do not resend.`,
+    })
+    announced.add(requestId)
+  }
+
   function tick() {
     try {
       const c = store.control()
@@ -235,12 +313,10 @@ export function submissions(
       for (const { requestId } of store.orphanClaims(running))
         store.finish(worker, requestId, 'review', 'storage-error')
       if (c.pause) return
-      for (const row of store.pendingProofs()) {
-        if (
-          proven(row.target, row.runtime, row.deliveryId) &&
-          store.resolve(row.requestId, 'delivered', row.deliveryId)
-        )
-          report(row.requestId, row.target, 'delivered', 'native-reconciled', row.deliveryId)
+      try {
+        reconcile()
+      } catch {
+        /* retain review; independent of dispatch */
       }
       for (const job of store.heads()) {
         if (running.has(job.requestId)) continue

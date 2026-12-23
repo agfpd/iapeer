@@ -495,6 +495,8 @@ export interface LaunchConfig extends LaunchAdapterConfig {
 }
 
 export interface LaunchResult {
+  /** Positive refusal before native input, never inferred from an error string. */
+  inputStarted?: false
   opencodeInput?: OpencodeInputRef
   inputUncertain?: true
   status: 'READY' | 'FAILED'
