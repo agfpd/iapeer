@@ -61,10 +61,11 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { LifecycleConfig } from '../lifecycle/index.ts'
 import { appendTurnEvent } from './turnslog.ts'
-import { readClaudeSessionCwd, readSessionSlices } from './sessionfiles.ts'
+import { type CodexOwner, codexRolloutOwner, readClaudeSessionCwd, readCodexWatch, readSessionSlices } from './sessionfiles.ts'
 
-/** Tail parsed per session file. The turn marker is always at the very end. */
+/** A Codex start can be buried under megabytes of tool output at cold seed. */
 const TAIL_BYTES = 128 * 1024
+const CODEX_TURN_BUDGET = 16 * 1024 * 1024
 /** Walk depth for the codex YYYY/MM/DD tree. */
 const CODEX_WALK_DEPTH = 3
 /** How far back the FIRST sweep looks, to seed state for sessions already running when the
@@ -162,44 +163,31 @@ export function parseClaudeTurn(text: string): TurnState | null {
  * HEAD when the tail may have cut it away.
  */
 export function parseCodexTurn(text: string, head = ''): TurnState | null {
-  let cwd = ''
-  const scanMeta = (src: string): void => {
-    for (const line of src.split('\n')) {
-      const s = line.trim()
-      if (!s.startsWith('{') || !s.includes('session_meta')) continue
-      try {
-        const d = JSON.parse(s) as { type?: string; payload?: { cwd?: unknown } }
-        if (d.type !== 'session_meta' || !d.payload) continue
-        if (typeof d.payload.cwd === 'string') cwd = d.payload.cwd
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-  scanMeta(head)
-  if (!cwd) scanMeta(text)
-  if (!cwd) return null // unattributable to a peer
+  const owner = codexRolloutOwner(head || text)
+  return owner && lastCodexBoundary(text, owner)
+}
 
-  let found: TurnState | null = null
-  for (const line of text.split('\n')) {
+function lastCodexBoundary(text: string, { cwd, sessionId }: CodexOwner): TurnState | null {
+  for (const line of text.split('\n').reverse()) {
     const s = line.trim()
     if (!s.startsWith('{') || (!s.includes('task_') && !s.includes('turn_aborted'))) continue
-    let d: { timestamp?: unknown; type?: unknown; payload?: { type?: unknown } }
+    let d: { timestamp?: unknown; type?: unknown; payload?: { type?: unknown; thread_id?: unknown } }
     try {
       d = JSON.parse(s)
     } catch {
       continue
     }
     if (d.type !== 'event_msg') continue
+    if (sessionId && d.payload?.thread_id != null && d.payload.thread_id !== sessionId) continue
     const p = d.payload?.type
     // `turn_aborted` (reason "interrupted") is how codex ends a turn the operator interrupted — NO
     // task_complete follows (real rollouts). Without it an interrupted codex turn stayed «working».
     if (p !== 'task_started' && p !== 'task_complete' && p !== 'turn_aborted') continue
     const atMs = toMs(d.timestamp)
     if (atMs === null) continue
-    found = { state: p === 'task_started' ? 'working' : 'idle', atMs, cwd }
+    return { state: p === 'task_started' ? 'working' : 'idle', atMs, cwd }
   }
-  return found
+  return null
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -332,8 +320,7 @@ export function scanTurnStates(deps: TurnScanDeps, sinceMs: number): TurnObserva
     }
   }
   for (const file of changedJsonl(deps.codexSessionsDir, floor, CODEX_WALK_DEPTH)) {
-    const t = readSessionSlices(file, TAIL_BYTES)
-    if (t) push(parseCodexTurn(t.tail, t.head), 'codex')
+    push(readCodexWatch(file, TAIL_BYTES, lastCodexBoundary, CODEX_TURN_BUDGET), 'codex')
   }
   return out
 }

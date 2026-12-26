@@ -25,6 +25,7 @@
 
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { StringDecoder } from 'node:string_decoder'
+import { codexParentMeta } from '../launch/codexTurn.ts'
 
 /** Chunk size for the forward scan. One read covers the common case. */
 const HEAD_CHUNK_BYTES = 64 * 1024
@@ -69,6 +70,23 @@ export function readClaudeSessionCwd(path: string): string | undefined {
  */
 export const MAX_FIRST_LINE_BYTES = 4 * 1024 * 1024
 
+function firstLine(fd: number, size: number, maxBytes: number): string {
+  const limit = Math.min(size, maxBytes)
+  const chunks: Buffer[] = []
+  let off = 0
+  while (off < limit) {
+    const buf = Buffer.allocUnsafe(Math.min(HEAD_CHUNK_BYTES, limit - off))
+    const got = readSync(fd, buf, 0, buf.length, off)
+    if (!got) return ''
+    const chunk = buf.subarray(0, got)
+    const nl = chunk.indexOf(10)
+    chunks.push(nl < 0 ? chunk : chunk.subarray(0, nl))
+    if (nl >= 0) return Buffer.concat(chunks).toString('utf8')
+    off += got
+  }
+  return off === size ? Buffer.concat(chunks).toString('utf8') : ''
+}
+
 /**
  * The file's FIRST LINE (without the trailing newline), read forward in bounded chunks.
  * Returns '' if the bound is hit before a newline — the honest "cannot read it" rather than a
@@ -78,27 +96,7 @@ export function readFirstLine(path: string, maxBytes = MAX_FIRST_LINE_BYTES): st
   let fd: number | null = null
   try {
     fd = openSync(path, 'r')
-    const size = fstatSync(fd).size
-    if (size <= 0) return ''
-    const limit = Math.min(size, maxBytes)
-    let acc = ''
-    let off = 0
-    while (off < limit) {
-      const want = Math.min(HEAD_CHUNK_BYTES, limit - off)
-      const buf = Buffer.alloc(want)
-      const got = readSync(fd, buf, 0, want, off)
-      if (got <= 0) break
-      const chunk = buf.subarray(0, got).toString('utf8')
-      const nl = chunk.indexOf('\n')
-      if (nl >= 0) return acc + chunk.slice(0, nl)
-      acc += chunk
-      off += got
-    }
-    // Reached EOF within the bound with no newline: the whole file IS one line — return it.
-    // (`off < limit` above only exits early when we hit the bound BEFORE EOF; a file smaller
-    // than the bound falls through to here with its complete single line in `acc`.)
-    if (off >= size) return acc
-    return '' // hit the bound before EOF → refuse to hand back a fragment of a longer line
+    return firstLine(fd, fstatSync(fd).size, maxBytes)
   } catch {
     return ''
   } finally {
@@ -110,6 +108,56 @@ export function readFirstLine(path: string, maxBytes = MAX_FIRST_LINE_BYTES): st
       }
     }
   }
+}
+
+export interface CodexOwner { cwd: string; sessionId?: string }
+
+/** Only physical line one describes this rollout. A child can inherit the
+ * parent's cwd, session_id and even a second, complete parent header. */
+export function codexRolloutOwner(text: string): CodexOwner | null {
+  try {
+    const nl = text.indexOf('\n')
+    const row = JSON.parse(nl < 0 ? text : text.slice(0, nl))
+    if (!codexParentMeta(row) || !row.payload.cwd || row.payload.thread_source === 'subagent') return null
+    const { cwd, session_id, id } = row.payload
+    return { cwd, sessionId: typeof session_id === 'string' ? session_id : typeof id === 'string' ? id : undefined }
+  } catch { return null }
+}
+
+/** Use the same descriptor for identity and evidence. Normally read just
+ * one tail; turn-watch can request older blocks until it finds a boundary.
+ * Carry the cut row as bytes so a split marker is parsed exactly once. */
+export function readCodexWatch<T>(
+  path: string, blockBytes: number, parse: (text: string, owner: CodexOwner) => T | null, budget = blockBytes,
+): T | null {
+  let fd: number | undefined
+  try {
+    fd = openSync(path, 'r')
+    let end = fstatSync(fd).size
+    const owner = codexRolloutOwner(firstLine(fd, end, MAX_FIRST_LINE_BYTES))
+    if (!owner) return null
+    const floor = Math.max(0, end - budget)
+    let carry: Buffer[] = []
+    while (end > floor) {
+      const start = Math.max(floor, end - blockBytes)
+      // At the budget edge also read the preceding byte: an exact row start counts.
+      const off = start === floor && start > 0 ? start - 1 : start
+      const block = Buffer.allocUnsafe(end - off)
+      if (readSync(fd, block, 0, block.length, off) !== block.length) return null
+      end = start
+      const nl = start ? block.indexOf(10) : -1
+      if (start && nl < 0) {
+        carry.unshift(block)
+        continue
+      }
+      const rows = block.subarray(nl + 1)
+      const result = parse((carry.length ? Buffer.concat([rows, ...carry]) : rows).toString('utf8'), owner)
+      if (result !== null) return result
+      carry = nl > 0 ? [block.subarray(0, nl)] : []
+    }
+  } catch { /* an unreadable rollout is not evidence */ }
+  finally { if (fd !== undefined) closeSync(fd) }
+  return null
 }
 
 export interface SessionSlices {

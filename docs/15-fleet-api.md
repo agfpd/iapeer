@@ -127,7 +127,10 @@ mtime, never a reconstruction:
 - **codex** — the rollout's `event_msg` payloads `task_started` → `working`, `task_complete` →
   `idle`; last one wins. Codex emits `task_complete` for a turn that ends on an error too, so
   the terminal-error path needs no separate marker. An INTERRUPTED turn ends on `turn_aborted`
-  (no `task_complete` follows) → `idle`.
+  (no `task_complete` follows) → `idle`. Only the peer's own rollout counts. A helper's
+  start, completion or abort never updates the parent's activity or emits a turn event.
+  If tool output fills the 128 KiB tail, the watch searches backwards for the last
+  boundary (up to 16 MiB), including on restart. No boundary means no new observation.
 - **claude** — the transcript's assistant `stop_reason`. **Only `tool_use` means the turn
   continues**; every other terminal reason (`end_turn`, `stop_sequence`, `max_tokens`, a future
   value, `null`) means it ended. The polarity is deliberately asymmetric: an unrecognised reason
@@ -139,7 +142,9 @@ mtime, never a reconstruction:
   `[Request interrupted by user]` / `[Request interrupted by user for tool use]` → `idle` (it
   used to read `working` forever on a stopped session, 18.10.2026).
 - **Attribution** — match the session's **initial** cwd to the registered peer or its nearest
-  ancestor: Claude's first non-sidechain cwd in the transcript, Codex's `session_meta.cwd`.
+  ancestor: Claude's first non-sidechain cwd in the transcript, Codex's opening
+  `session_meta.payload.cwd` (CLI or legacy, not a subagent or fork). A repeated header
+  in copied history cannot change the owner or substitute for an unreadable first line.
   Later event cwd values are working-directory data, never identity: even `cd` into another
   peer's directory cannot transfer ownership. Missing initial evidence means no attribution.
 

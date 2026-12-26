@@ -78,7 +78,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { LifecycleConfig } from '../lifecycle/index.ts'
 import type { NoticeBoard } from './notices.ts'
-import { readClaudeSessionCwd, readSessionSlices } from './sessionfiles.ts'
+import { type CodexOwner, codexRolloutOwner, readClaudeSessionCwd, readCodexWatch, readSessionSlices } from './sessionfiles.ts'
 import { endpointPrivateDir } from '../storage/index.ts'
 import { readOpencodeState } from '../opencode/journal.ts'
 
@@ -234,27 +234,11 @@ export function codexNativeErrorType(value: unknown): string | undefined {
 }
 
 export function parseCodexRollout(text: string, sinceMs: number, head = ''): RawDetection | null {
-  let cwd = ''
-  let sessionId: string | undefined
-  const scanMeta = (src: string): void => {
-    for (const line of src.split('\n')) {
-      const s = line.trim()
-      if (!s.startsWith('{') || !s.includes('session_meta')) continue
-      try {
-        const d = JSON.parse(s) as { type?: string; payload?: { cwd?: unknown; session_id?: unknown; id?: unknown } }
-        if (d.type !== 'session_meta' || !d.payload) continue
-        if (typeof d.payload.cwd === 'string') cwd = d.payload.cwd
-        if (typeof d.payload.session_id === 'string') sessionId = d.payload.session_id
-        else if (typeof d.payload.id === 'string') sessionId = d.payload.id
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-  scanMeta(head)
-  if (!cwd) scanMeta(text)
-  if (!cwd) return null // unattributable to a peer
+  const owner = codexRolloutOwner(head || text)
+  return owner && codexRefusal(text, sinceMs, owner)
+}
 
+function codexRefusal(text: string, sinceMs: number, { cwd, sessionId }: CodexOwner): RawDetection | null {
   let found: RawDetection | null = null
   // Path-(b) rolling state, in file order (= time order):
   /** Latest snapshot that still HAD a window — the exhausted-window/resets evidence. */
@@ -276,6 +260,7 @@ export function parseCodexRollout(text: string, sinceMs: number, head = ''): Raw
       payload?: {
         type?: unknown
         turn_id?: unknown
+        thread_id?: unknown
         model?: unknown
         last_agent_message?: unknown
         completed_at?: unknown
@@ -291,6 +276,7 @@ export function parseCodexRollout(text: string, sinceMs: number, head = ''): Raw
     }
     const p = d.payload
     if (!p) continue
+    if (sessionId && p.thread_id != null && p.thread_id !== sessionId) continue
 
     // The dead turn's own turn_context names the model (real bytes: "gpt-5.6-sol").
     if (d.type === 'turn_context') {
@@ -592,8 +578,7 @@ export function scanMuteEvents(deps: ScanDeps, sinceMs: number): MuteDetection[]
   }
   // codex: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
   for (const file of changedJsonl(deps.codexSessionsDir, floor, CODEX_WALK_DEPTH)) {
-    const t = readSessionSlices(file, TAIL_BYTES)
-    if (t) push(parseCodexRollout(t.tail, floor, t.head), 'codex', file)
+    push(readCodexWatch(file, TAIL_BYTES, (text, owner) => codexRefusal(text, floor, owner)), 'codex', file)
   }
   // opencode: the core-owned journal per endpoint (personality is known — no cwd mapping needed).
   for (const j of deps.opencodeJournals?.() ?? []) {

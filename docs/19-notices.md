@@ -362,11 +362,14 @@ nothing to spare). A sweep only opens files whose mtime moved since the last pas
 
 Attribution does not derive the path from `cwd`. It reads the cwd each file states **about
 itself** (claude: the first non-sidechain cwd, read from the beginning of the transcript;
-codex: `session_meta.payload.cwd`) and matches
+codex: the opening `session_meta.payload.cwd` of a peer rollout, as for
+[turn activity](15-fleet-api.md#activity--is-this-runtime-in-a-turn)) and matches
 it against the registry, case-insensitively — the peer whose cwd is that path or its NEAREST
 ancestor (a peer that `cd`-ed into a subdirectory stays itself, 18.10.2026; ancestors shallower
 than `/<a>/<b>/<c>` match only exactly). A file whose cwd belongs to no peer is ignored —
-a human's own session never notifies.
+a human's own session never notifies. A Codex helper's refusal cannot mark the parent
+mute or park it, even if its history includes a copy of the parent's header. Account-wide
+quota windows remain usable to resolve a reset for a real refusal.
 
 The reason is that one rule must serve both runtimes: the claude slug is a naming convention we
 do not own, and a codex rollout carries no cwd in its path at all (`YYYY/MM/DD/rollout-*`), so
