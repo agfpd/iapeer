@@ -3,6 +3,9 @@ import { deliveryOriginFields } from '../core/deliveryOrigin.ts'
 import { rmSync } from 'node:fs'
 import { listAcceptance, readAcceptance, writeAcceptance, acceptancePath, readResolutionNotice, writeResolutionNotice, type AcceptanceRecord } from '../launch/acceptanceStore.ts'
 import { codexReceiptBaseline } from '../launch/codexDelivery.ts'
+import type { LifecycleConfig } from '../lifecycle/index.ts'
+import { listInflightIdentities, readInflight } from '../lifecycle/inflight.ts'
+import { listFailoverTasks } from '../lifecycle/failover.ts'
 import { pidStartToken } from '../supervisor/paths.ts'
 import { decodeEnvelope } from '../codec/index.ts'
 import { isContinuationInput } from '../codec/continuation.ts'
@@ -45,6 +48,7 @@ function noticePayload(r: AcceptanceRecord, runDir: string): { message: string; 
   return { message: JSON.stringify(event), attachments: [event.originalEnvelopeFile] }
 }
 export interface AcceptanceOptions {
+  cfg?: LifecycleConfig
   suppress?: (personality:string, since:number)=>boolean
   runDir: string
   logDir: string
@@ -66,6 +70,28 @@ export async function processAcceptance(opts: AcceptanceOptions): Promise<void> 
 }
 async function reconcile(opts: AcceptanceOptions): Promise<void> {
   const now = opts.now ?? Date.now(), isAlive = opts.processAlive ?? alive, send = opts.send ?? routeSend
+  // The first tick after prolonged downtime may run GC before the inflight sweep.
+  // Read active references once per pass, only if there is an expired receipt.
+  let retained: Set<string> | null | undefined
+  const collect = (r: AcceptanceRecord) => {
+    if (!(now - r.updatedAt > FINAL_KEEP_MS)) return
+    if (opts.cfg && retained === undefined) {
+      const ids = new Set<string>()
+      const retain = (input: { nativeDeliveryId?: string; pendingDeliveryId?: string }) => {
+        if (input.nativeDeliveryId) ids.add(input.nativeDeliveryId)
+        if (input.pendingDeliveryId) ids.add(input.pendingDeliveryId)
+      }
+      try {
+        for (const identity of listInflightIdentities(opts.cfg.stateDir)) {
+          for (const e of readInflight(opts.cfg.stateDir, identity)) retain(e)
+        }
+        for (const task of listFailoverTasks(opts.cfg)) retain(task)
+        retained = ids
+      } catch { retained = null } // unreadable custody: skip GC, not reconciliation
+    }
+    if (retained === null || retained?.has(r.id)) return
+    rmSync(acceptancePath(opts.runDir, r.id), { force: true })
+  }
   for (const r of listAcceptance(opts.runDir)) {
     const runtime = r.identity.startsWith('claude-') ? 'claude' : 'codex'
     const personality = r.identity.slice(runtime.length + 1)
@@ -91,7 +117,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       continue
     }
     if (r.status === 'rejected' || (r.status === 'delivered' && !r.managed)) {
-      if (now - r.updatedAt > FINAL_KEEP_MS) rmSync(acceptancePath(opts.runDir, r.id), { force: true })
+      collect(r)
       continue
     }
     if (r.status === 'prepared' || r.status === 'sending') {
@@ -112,8 +138,11 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
         landed: () => deliveryLanded({ runtime, personality, cwd: r.cwd, ts: r.createdAt, rendered: r.message }, { ...opts.env, HOME: r.home }),
       } : codexReceiptBaseline(r.home, r.cwd, r.message, r.snapshot)
       r.managed = true
-      if (receipt.landed()) { r.status = 'delivered'; r.reason = 'native user-input receipt' }
-      else if (r.status === 'prepared') { r.status = 'failed'; r.reason = 'writer died before paste boundary' }
+      if (receipt.landed()) {
+        r.status = 'delivered'; r.reason = 'native user-input receipt'
+        const binding = 'binding' in receipt && receipt.binding()
+        if (binding) r.codexInput = binding
+      } else if (r.status === 'prepared') { r.status = 'failed'; r.reason = 'writer died before paste boundary' }
       else {
         const allNativeDead = r.embeddedNative === true && !!r.nativeProcesses?.length && r.nativeProcesses.every(p => !isAlive(p.pid, p.token))
         if (allNativeDead) r.deadSince ??= now
@@ -184,8 +213,8 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       r.lastAlertAt = now
       writeAcceptance(opts.runDir, r)
     }
-    if (['delivered', 'failed'].includes(r.status) && now - r.updatedAt > FINAL_KEEP_MS
+    if (['delivered', 'failed'].includes(r.status)
       && (!from || from.fromRuntime === 'core' || r.callerNotice === 'sent' || r.callerNotice === 'audit')
-      && (r.status === 'delivered' || !operator || r.operatorNotice === 'sent' || r.operatorNotice === 'audit')) rmSync(acceptancePath(opts.runDir, r.id), { force: true })
+      && (r.status === 'delivered' || !operator || r.operatorNotice === 'sent' || r.operatorNotice === 'audit')) collect(r)
   }
 }

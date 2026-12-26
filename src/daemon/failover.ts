@@ -9,6 +9,7 @@ import { hostSessionAlive, hostSessionToken, killPtyHost } from '../launch/ptyHo
 import { resolveCallerIdentity, systemCaller } from '../identity/index.ts'
 import { findPeer, readPeersIndex } from '../registry/index.ts'
 import { deliveryCompleted, deliveryProcessed, routeSend, type RouteDeps } from '../transport/index.ts'
+import { hasCodexReceipt, nativeCodexProof } from '../transport/codexProof.ts'
 import { appendLifecycleEvent } from '../lifecycle/eventlog.ts'
 import { failureContainsTask, failureForTask, refusedBeforeWork, refusalReviewReason } from './failoverProof.ts'
 import type { NoticeBoard } from './notices.ts'
@@ -87,20 +88,30 @@ export async function processFailovers(cfg: LifecycleConfig, env: NodeJS.Process
       if (['transferred', 'review', 'finished', 'released'].includes(task.state)) continue
       const peer = findPeer(readPeersIndex({ env }), task.personality)
       if (!peer || isLaunchdManaged(task.personality, env) || !failoverEnabled(peer.cwd)) continue
+      // A persisted claim may predate exact Codex receipt binding. Never
+      // quarantine or stop a hosting on stale, copied or changed evidence.
+      if (task.state === 'claimed' && task.runtime === 'codex' &&
+          (!task.failure || !(seam.belongs ?? failureContainsTask)(task, task.failure, env))) {
+        task.state = 'review'; task.reviewReason = 'native-refusal-mismatch'
+        saveFailoverTask(cfg, task); log(task, 'review'); continue
+      }
       if (task.state === 'watching') {
         // Positive failure evidence wins over native task_complete: a refused Codex
         // call also writes task_complete, and a Claude refusal is an assistant row.
         const watching = (): boolean => {
           const newest = providerFailure(cfg, task.identity)
-          const failure = task.failure ?? (newest ? failureForTask(task, newest) : undefined)
+          const failure = task.failure ?? (newest ? failureForTask(task, newest, env) : undefined)
           if (!failure || failure.atMs < task.ts) {
-            if ((seam.processed ?? deliveryProcessed)(task, env) && (seam.completed ? seam.completed(task, env) : deliveryCompleted(task, env, undefined, true))) {
+            const bound = !seam.processed && !seam.completed && hasCodexReceipt(task)
+            const proof = bound ? nativeCodexProof(task, env) : undefined
+            if (bound ? proof?.processed && proof.success :
+                (seam.processed ?? deliveryProcessed)(task, env) && (seam.completed ? seam.completed(task, env) : deliveryCompleted(task, env, undefined, true))) {
               task.state = 'finished'; saveFailoverTask(cfg, task)
             }
             return true
           }
           if (!failure.sessionId || !failure.file) return true // unknown evidence: no transfer
-          if (!(seam.belongs ?? failureContainsTask)(task, failure)) {
+          if (!(seam.belongs ?? failureContainsTask)(task, failure, env)) {
             if (deliveryCompleted(task, env, undefined, true)) { task.state = 'finished'; saveFailoverTask(cfg, task) }
             return true
           }
@@ -147,7 +158,7 @@ export async function processFailovers(cfg: LifecycleConfig, env: NodeJS.Process
       }
       // Re-read AFTER shutdown: automatic provider retries could have raced the
       // first detector. Only the final, immutable transcript can authorize replay.
-      const reason = seam.proof ? (proof(task, task.failure) ? undefined : 'proof-rejected') : refusalReviewReason(task, task.failure)
+      const reason = seam.proof ? (proof(task, task.failure, env) ? undefined : 'proof-rejected') : refusalReviewReason(task, task.failure, env)
       const safe = reason === undefined
       task.reviewReason = reason
       if (isStopped(cfg, task.identity) || isLaunchdManaged(task.personality, env)) continue

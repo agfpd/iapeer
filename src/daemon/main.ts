@@ -93,6 +93,7 @@ import { randomBytes } from 'crypto'
 import { HELD_NOTICE_MAX_AGE_MS, heldBackoff, holdNotice, readHeldNotices, writeHeldNotices, type HeldNotice, clearSelfEnded, listInflightIdentities, listInterruptedIdentities, listOrphanIdentities, readSelfEnded, recordInflight, sweepInflight, takeInterrupted, takeOrphans, type InflightEntry } from '../lifecycle/inflight.ts'
 import { processAcceptance } from './acceptance.ts'
 import { readAcceptance, writeAcceptance } from '../launch/acceptanceStore.ts'
+import { hasCodexReceipt, matchesCodexReceipt, nativeCodexProof } from '../transport/codexProof.ts'
 import { inflightAcceptanceId, readInflight } from '../lifecycle/inflight.ts'
 import { hostRunDir, hostSessionAlive, hostSessionToken } from '../launch/ptyHost.ts'
 import { recordFailoverTask, recordProviderFailure, sessionQuarantined } from '../lifecycle/failover.ts'
@@ -323,7 +324,7 @@ export async function processInflight(
   seam: { send?: typeof routeSend; processed?: (e: InflightEntry) => boolean; landed?: (e: InflightEntry) => boolean; completed?: (e: InflightEntry) => boolean } = {},
 ): Promise<void> {
   const acceptanceRunDir = cfg.supervisorRunDir ?? join(cfg.stateDir, '..', 'supervisor')
-  const processed = seam.processed ?? ((e: InflightEntry) => deliveryProcessed(e, env))
+  const processed = seam.processed ?? ((e: InflightEntry) => deliveryProcessed({ ...e, supervisorRunDir: acceptanceRunDir }, env))
   const send = seam.send ?? routeSend
   /** A notice FROM the core's system identity to the entry's original sender. Registry-independent
    *  (systemCaller is synthesized), so it is deliverable on every install — the earlier sender was the
@@ -389,11 +390,22 @@ export async function processInflight(
     const current = hostSessionAlive(identity, env) ? hostSessionToken(identity, env) : null
     const n = sweepInflight(cfg.stateDir, identity, {
       transferring: e => transferringInput(cfg, e),
-      acceptance: id => { const r = readAcceptance(acceptanceRunDir, id); return r?.resolution ? 'rejected' : r?.status },
+      acceptance: (id, e) => {
+        const r = readAcceptance(acceptanceRunDir, id)
+        if (!r || (e.runtime === 'codex' && !matchesCodexReceipt(e, r))) return
+        return r.resolution ? 'rejected' : r.status
+      },
       sessionToken: () => current,
       selfEndedToken: selfEnded,
       processed,
-      completed: seam.completed ?? ((e: InflightEntry) => deliveryCompleted(e, env)),
+      completed: seam.completed ?? (e => {
+        if (!hasCodexReceipt(e)) return deliveryCompleted(e, env)
+        const proof = nativeCodexProof({ ...e, supervisorRunDir: acceptanceRunDir }, env)
+        // The sweep is the ledger writer. Preserve a late turn binding on
+        // its normal rewrite, not by racing the acceptance record writer.
+        if (proof) e.codexInput = proof.input
+        return proof?.terminal === true
+      }),
       landed: seam.landed ?? ((e: InflightEntry) => deliveryLanded(e, env)),
     })
     if (n > 0) appendLifecycleEvent(cfg.eventLogDir, { ev: 'inflight-orphaned', identity, count: n }, { env })
@@ -724,7 +736,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
         await processContinuities(cfg, env)
         await processFailovers(cfg, env, { env, continuityGate, wake: makeWakeFn(cfg, env), noteInflight, noteLiveTopic, ephemeral,
           noteDelivered: identity => setLastDelivered(cfg, identity) }, board)
-        await processAcceptance({ suppress:(peer,since)=>diagnosticBlocked(cfg,peer,since,env), runDir: cfg.supervisorRunDir ?? join(cfg.stateDir, '..', 'supervisor'), logDir: cfg.eventLogDir, env, board,
+        await processAcceptance({ cfg, suppress:(peer,since)=>diagnosticBlocked(cfg,peer,since,env), runDir: cfg.supervisorRunDir ?? join(cfg.stateDir, '..', 'supervisor'), logDir: cfg.eventLogDir, env, board,
           routeDeps: { env, continuityGate, wake: makeWakeFn(cfg, env), noteInflight } })
         const outcomes = await assessmentPass(cfg, env, pendingReason)
         await processEagerRelaunches(cfg, outcomes, { env })

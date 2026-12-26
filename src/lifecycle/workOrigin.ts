@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../storage/index.ts'
 import { deliveryCompleted, deliveryLanded, type InflightNote } from '../transport/index.ts'
+import { hasCodexReceipt, nativeCodexProof } from '../transport/codexProof.ts'
 import { hostSessionToken } from '../launch/ptyHost.ts'
 import type { LifecycleConfig } from './index.ts'
 
@@ -43,7 +44,12 @@ export function workOriginAtLimit(cfg: LifecycleConfig, identity: string, eventA
   const current = hostSessionToken(identity, env)
   if (current && current !== r.sessionToken) return
   const probe = { ...r, file }
-  if (!deliveryLanded(probe, env) || deliveryCompleted(probe, env, eventAtMs)) return
+  if (hasCodexReceipt(probe)) {
+    // An unclosed turn followed by a different turn's refusal is not a
+    // licence to resume. Bind the observed limit to this very terminal.
+    const proof = nativeCodexProof({ ...probe, supervisorRunDir: cfg.supervisorRunDir }, env)
+    if (!file || !proof?.terminal || proof.success || proof.terminalAtMs !== eventAtMs) return
+  } else if (!deliveryLanded(probe, env) || deliveryCompleted(probe, env, eventAtMs)) return
   return { sessionToken: r.sessionToken, deliveredAtMs: r.ts, caller: r.caller, ...(r.failoverTaskId ? { automaticFailover: true as const } : {}) }
 }
 

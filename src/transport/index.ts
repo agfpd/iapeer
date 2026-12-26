@@ -19,6 +19,7 @@ import { opencodeInputProof } from '../opencode/inputProof.ts'
 import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'fs'
 import { codexCompletion, type CodexCompletion } from './codexCompletion.ts'
+import { hasCodexReceipt, nativeCodexProof, codexReceiptHosting } from './codexProof.ts'
 import { join } from 'path'
 import { homedir } from 'os'
 import { randomUUID } from 'node:crypto'
@@ -49,7 +50,9 @@ import { readJournalTail } from '../opencode/journal.ts'
 // reads them from getAdapter(target.runtime) for the tui submit path. One-way
 // dependency: launch does NOT import transport, so no cycle.
 import { getAdapter } from '../launch/index.ts'
-import { codexSessionCwd } from '../launch/adapters/transcriptTail.ts'
+import { codexSessionCwd, readFirstLine } from '../launch/adapters/transcriptTail.ts'
+import { codexChildMeta } from '../launch/codexTurn.ts'
+import type { CodexInputRef } from '../launch/acceptanceStore.ts'
 import type { ControlCommand } from '../launch/types.ts'
 // Spawn-flip Ф0b-2: warm-deliver is HOST-AWARE. hostSessionAlive (runtime-state host detect, an
 // @xterm-free pid-file check) + deliverHosted (the pure-protocol socket leaf, Ф0a) come from
@@ -902,6 +905,12 @@ export function transcriptCarriesEnvelope(
 /** The shape transport needs to judge one inflight delivery (a subset of lifecycle's InflightEntry —
  *  transport never imports lifecycle). */
 export interface ProcessedProbe {
+  codexInput?: CodexInputRef
+  identity?: string
+  sessionToken?: string | null
+  nativeDeliveryId?: string
+  pendingDeliveryId?: string
+  supervisorRunDir?: string
   opencodeInput?: OpencodeInputRef
   /** Restrict a provenance probe to the transcript that actually reported the limit. */
   file?: string
@@ -922,6 +931,15 @@ function explicitOpencodeProof(probe: ProcessedProbe, env: NodeJS.ProcessEnv, be
 }
 
 const PROCESSED_TAIL_BYTES = 16 * 1024 * 1024
+
+// Legacy probes (including non-IAP assessments) must not discover a
+// descendant as their only match. A native marker without its receipt
+// does not turn into a valid text-only ledger entry.
+function eligibleLegacyFile(probe: ProcessedProbe, path: string): boolean {
+  if (probe.runtime !== 'codex') return true
+  if (/\n\[iapeer deliveryId=[^\]]+\]\s*$/.test(probe.rendered)) return false
+  try { return !codexChildMeta(JSON.parse(readFirstLine(path) ?? '{}')) } catch { return false }
+}
 
 function probeTail(text: string, afterMs?: number): string {
   if (afterMs === undefined) return text
@@ -998,6 +1016,7 @@ function claudeDeliveryState(tail: string, needles: string[], successOnly = fals
  * a false negative costs a duplicate redelivery, never a silent loss.
  */
 export function deliveryProcessed(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (hasCodexReceipt(probe)) return nativeCodexProof(probe, env)?.processed === true
   if (probe.opencodeInput) return explicitOpencodeProof(probe, env)?.started === true
   const needles = confirmNeedles(probe.rendered)
   if (!needles.length || needles.every(n => !n)) return false
@@ -1032,7 +1051,7 @@ export function deliveryProcessed(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
     } catch {
       continue
     }
-    if (st.mtimeMs < probe.ts - 5000) continue
+    if (st.mtimeMs < probe.ts - 5000 || !eligibleLegacyFile(probe, path)) continue
     const tail = probeTail(readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES)), probe.afterMs)
     if (probe.runtime === 'claude') {
       const semantic = claudeDeliveryState(tail, needles)
@@ -1077,6 +1096,10 @@ function isInterruptMarkerLine(o: { message?: unknown }): boolean {
 }
 
 export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env, beforeMs?: number, successOnly = false): boolean {
+  if (hasCodexReceipt(probe)) {
+    const proof = nativeCodexProof(probe, env, beforeMs)
+    return !!proof && (successOnly ? proof.success : proof.terminal)
+  }
   if (probe.opencodeInput) return explicitOpencodeProof(probe, env, beforeMs)?.completed === true
   const needles = confirmNeedles(probe.rendered)
   if (!needles.length || needles.every(n => !n)) return false
@@ -1112,10 +1135,12 @@ export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
     } catch {
       continue
     }
-    if (st.mtimeMs < probe.ts - 5000) continue
+    if (st.mtimeMs < probe.ts - 5000 || !eligibleLegacyFile(probe, path)) continue
     const bytes = readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES))
     if (probe.runtime === 'codex') {
-      const found = codexCompletion(bytes, s => textCarriesAll(s, needles), probe.afterMs, beforeMs)
+      const found = codexCompletion(bytes, s =>
+        !(probe.sessionToken !== undefined && /\n\[iapeer deliveryId=[^\]]+\]\s*$/.test(s)) &&
+          textCarriesAll(s, needles), probe.afterMs, beforeMs)
       if (found && codex) return false // ambiguous native session
       codex ??= found
       continue
@@ -1165,6 +1190,7 @@ export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
  * always landed: their delivery ack is a native persistence ack.
  */
 export function deliveryLanded(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (hasCodexReceipt(probe)) return !!nativeCodexProof(probe, env)
   if (probe.opencodeInput) return explicitOpencodeProof(probe, env)?.landed === true
   if (getAdapter(probe.runtime).deliveryConfirm === 'structural') return true
   const needles = confirmNeedles(probe.rendered)
@@ -1176,7 +1202,7 @@ export function deliveryLanded(probe: ProcessedProbe, env: NodeJS.ProcessEnv = p
     } catch {
       continue
     }
-    if (st.mtimeMs < probe.ts - 5000) continue
+    if (st.mtimeMs < probe.ts - 5000 || !eligibleLegacyFile(probe, path)) continue
     for (const line of readFileTailFrom(path, Math.max(0, st.size - PROCESSED_TAIL_BYTES)).split(/\r?\n/)) {
       if (!line.trim()) continue
       try {
@@ -1735,6 +1761,10 @@ function noteInflight(
   if (!deps.noteInflight) return
   try {
     if (getAdapter(target.runtime).kind !== 'tui') return
+    // The host can disappear or be replaced while awaiting acceptance.
+    // A Codex receipt owns the pre-paste generation, not today's pidfile.
+    const hosting = target.runtime === 'codex' && info.nativeDeliveryId
+      ? codexReceiptHosting(target.address, info.nativeDeliveryId, env) : undefined
     deps.noteInflight({
       deliveryOrigin: info.deliveryOrigin,
       ...(info.failoverEligible ? { failoverEligible: true as const } : {}),
@@ -1751,7 +1781,7 @@ function noteInflight(
       personality: target.personality,
       runtime: target.runtime,
       cwd,
-      sessionToken: info.inputHosting ?? hostSessionToken(target.address, env),
+      sessionToken: hosting ?? info.inputHosting ?? hostSessionToken(target.address, env),
       caller: { personality: info.caller.personality, runtime: info.caller.runtime },
       message: info.message,
       ...(info.explicitRuntime ? { explicitRuntime: true as const } : {}),

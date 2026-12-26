@@ -10,16 +10,16 @@ import { pidPath, servePath } from '../supervisor/paths.ts'
 import { captureHostState } from '../supervisor/capture.ts'
 import { randomUUID } from 'node:crypto'
 import { pidStartToken } from '../supervisor/paths.ts'
-import { acceptancePath, writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot } from './acceptanceStore.ts'
+import { acceptancePath, writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot, type CodexInputRef } from './acceptanceStore.ts'
+import { codexParentMeta, codexUserRecordCarries, fileKey, normalizeSubmission as normalize, readCodexTurn } from './codexTurn.ts'
+export { codexUserRecordCarries } from './codexTurn.ts'
 import { execFile, spawnSync } from 'node:child_process'
 import { codexInputObstacle, lastCodexPrompt } from './codexReadiness.ts'
 
 export interface CodexInputState { text: string; composerOccupied: boolean }
-const normalize = (s: string) => s.replace(/\r/g, '').trim()
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim()
 const canonical = (p: string) => { try { return realpathSync(p) } catch { return p } }
 const size = (p: string) => { try { return statSync(p).size } catch { return 0 } }
-function fileKey(s: { dev: number; ino: number }) { return `${s.dev}:${s.ino}` }
 function tail(p: string, offset: number, key?: string): string {
   let fd: number | undefined
   try {
@@ -30,17 +30,8 @@ function tail(p: string, offset: number, key?: string): string {
     if (key && fileKey(fstatSync(fd)) !== key) return ''
     const b = Buffer.alloc(n)
     const got = readSync(fd, b, 0, n, offset)
-    return b.subarray(0, got).toString('utf8')
+    return got === n ? new TextDecoder('utf-8', { fatal: true }).decode(b) : ''
   } catch { return '' } finally { if (fd !== undefined) closeSync(fd) }
-}
-function rows(text: string): any[] {
-  return text.split('\n').flatMap(l => { try { return [JSON.parse(l)] } catch { return [] } })
-}
-
-/** Only native USER records count, never an assistant/tool quoting a message. */
-export function codexUserRecordCarries(r: any, message: string): boolean {
-  if (r?.type !== 'response_item' || r.payload?.type !== 'message' || r.payload.role !== 'user') return false
-  return Array.isArray(r.payload.content) && r.payload.content.some((c: any) => c?.type === 'input_text' && typeof c.text === 'string' && normalize(c.text) === normalize(message))
 }
 
 // Only the observation concurrent with the final readiness capture can
@@ -61,7 +52,7 @@ export async function captureWithRollout<T>(capture: () => Promise<T>, pid: numb
           const rollout = files[0]!.slice(1)
           const rolloutKey = fileKey(statSync(rollout))
           const meta = JSON.parse(readFirstLine(rollout) ?? '{}')
-          if (meta?.type !== 'session_meta' || !meta.payload?.id || typeof meta.payload.id !== 'string'
+          if (!codexParentMeta(meta) || !meta.payload?.id || typeof meta.payload.id !== 'string'
             || typeof meta.payload.cwd !== 'string' || canonical(meta.payload.cwd) !== canonical(cwd)) return
           pin = { rollout, rolloutKey, rolloutId: meta.payload.id }
         } catch { /* unbound */ }
@@ -77,13 +68,7 @@ export async function captureWithRollout<T>(capture: () => Promise<T>, pid: numb
 export function codexReceiptBaseline(home: string, cwd: string, message: string, saved?: ReceiptSnapshot, rollout = saved?.rollout) {
   const root = join(home, 'sessions'), target = canonical(cwd)
   const candidates = (): string[] => {
-    if (rollout) {
-      try {
-        if (saved?.rolloutKey && fileKey(statSync(rollout)) !== saved.rolloutKey) return []
-        if (saved?.rolloutId && JSON.parse(readFirstLine(rollout) ?? '{}')?.payload?.id !== saved.rolloutId) return []
-        return canonical(codexSessionCwd(rollout) ?? '') === target ? [rollout] : []
-      } catch { return [] }
-    }
+    if (rollout) return [rollout] // only for the pre-paste offsets; select() validates the header
     const out: string[] = []
     const visit = (dir: string) => {
       let entries
@@ -98,35 +83,84 @@ export function codexReceiptBaseline(home: string, cwd: string, message: string,
   }
   const offsets = new Map(saved?.offsets ?? candidates().map(p => [p, size(p)] as [string, number]))
   const history = join(home, 'history.jsonl'), historyOffset = saved?.historyOffset ?? size(history)
-  // Cold rollouts can be created after paste. Never infer ownership from
-  // cwd/mtime; use the post-baseline full submission to identify the thread.
-  function submissionIds() {
-    return new Set(rows(tail(history, historyOffset))
-      .filter(r => typeof r?.text === 'string' && normalize(r.text) === normalize(message))
-      .map(r => r.session_id))
+  // History must describe a single post-baseline submission. A bad slice
+  // isn't an empty history: it could be hiding a conflicting session.
+  function submissionId(): string | null | undefined {
+    try {
+      if (!Number.isSafeInteger(historyOffset) || historyOffset < 0) return
+      if (!existsSync(history)) return historyOffset === 0 ? null : undefined
+      if (statSync(history).size === historyOffset) return null
+      const text = tail(history, historyOffset)
+      if (!text.endsWith('\n')) return
+      let id: string | null = null
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue
+        const r = JSON.parse(line)
+        if (typeof r?.text !== 'string' || normalize(r.text) !== normalize(message)) continue
+        if (id !== null || typeof r.session_id !== 'string' || !r.session_id) return
+        id = r.session_id
+      }
+      return id
+    } catch { return }
   }
-  function submittedFile() {
-    const ids = submissionIds()
-    const [id] = ids
-    if (ids.size !== 1 || typeof id !== 'string' || !id) return
-    const files = candidates().filter(p => {
-      if (!p.endsWith(`-${id}.jsonl`)) return false
-      try { return JSON.parse(readFirstLine(p) ?? '{}')?.payload?.id === id } catch { return false }
-    })
-    return files.length === 1 ? files[0] : undefined
+
+  // Recheck the original header, not a cached cwd or an inherited later
+  // session_meta. A contradictory pin is never permission to try a sibling.
+  function select(requireHistory: boolean) {
+    try {
+      const id = submissionId()
+      if (id === undefined || (!id && (requireHistory || !rollout))) return
+      const files = rollout ? [rollout] : candidates().filter(f => f.endsWith(`-${id}.jsonl`))
+      const [path] = files
+      if (!path || files.length !== 1 || !canonical(path).startsWith(canonical(root) + '/')) return
+      if (requireHistory && !path.endsWith(`-${id}.jsonl`)) return
+      const key = fileKey(statSync(path))
+      const meta = JSON.parse(readFirstLine(path) ?? '{}')
+      const session = meta?.payload?.id
+      if (!codexParentMeta(meta) || canonical(meta.payload.cwd) !== target ||
+          (id && id !== session) || (saved?.rolloutKey && saved.rolloutKey !== key) ||
+          (saved?.rolloutId && saved.rolloutId !== session)) return
+      if (saved && offsets.size !== saved.offsets.length) return
+      const offset = offsets.get(path) ?? 0
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset > statSync(path).size) return
+      // Legacy path-only snapshots remain readable at the acceptance gate,
+      // but cannot prove a turn without an independent session binding.
+      const ref = typeof session === 'string' && session && (id || (saved?.rolloutKey && saved.rolloutId))
+        ? { rollout: path, rolloutKey: key, rolloutId: session } : undefined
+      return { path, key, offset, ref }
+    } catch { return }
   }
+  let observed: CodexInputRef | undefined
   return {
     snapshot: { rollout, rolloutKey: saved?.rolloutKey, rolloutId: saved?.rolloutId, offsets: [...offsets.entries()], historyOffset },
+    session: () => select(false),
+    binding: () => observed,
     landed: () => {
-      if (saved?.rolloutId) {
-        const ids = submissionIds()
-        if (ids.size && (ids.size !== 1 || !ids.has(saved.rolloutId))) return false
+      const selected = select(false)
+      if (!selected) return false
+      const { path, offset, key, ref } = selected
+      const text = tail(path, offset, key)
+      let pos = offset
+      for (const line of text.split('\n').slice(0, -1)) {
+        try {
+          if (line && codexUserRecordCarries(JSON.parse(line), message)) {
+            // Don't stall the paste gate reading a long-running turn. The
+            // full bounded probe can recover an earlier start on the sweep.
+            const turn = ref && readCodexTurn(ref, offset, message, undefined, 256 * 1024)
+            observed = ref && { ...ref, inputOffset: pos, turnId: turn?.turnId }
+            return true
+          }
+        } catch { return false }
+        pos += Buffer.byteLength(line) + 1
       }
-      const p = rollout ? candidates()[0] : submittedFile()
-      return !!p && rows(tail(p, offsets.get(p) ?? 0, saved?.rolloutKey)).some(r => codexUserRecordCarries(r, message))
+      return false
     },
-    // History alone is not a receipt; the live queue path also requires native UI evidence.
-    submitted: () => !!submittedFile(),
+    // History alone isn't a receipt; the busy path still requires native UI evidence.
+    submitted: () => {
+      const selected = select(true)
+      observed = selected?.ref
+      return !!selected
+    },
   }
 }
 
@@ -299,6 +333,7 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
       sameHost, attached,
     })
     record.status = result.acceptance === 'pending' ? 'pending' : result.ok ? 'delivered' : 'rejected'
+    if (record.status === 'delivered') record.codexInput = receipt.binding()
     record.managed = result.acceptance === 'pending'
     record.reason = result.error; record.updatedAt = Date.now()
     writeAcceptance(runDir, record)

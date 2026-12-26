@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { appendFileSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readHeldNotices, writeHeldNotices, unfinishedInflight, inflightAcceptanceId, listInterruptedIdentities, listOrphanIdentities, readInflight, recordInflight, sweepInflight, takeInterrupted, takeOrphans, type InflightEntry } from './inflight.ts'
+import { readHeldNotices, writeHeldNotices, unfinishedInflight, inflightAcceptanceId, listInterruptedIdentities, listOrphanIdentities, readInflight, recordInflight, sameNativeInput, settleFailoverInflight, sweepInflight, takeInterrupted, takeOrphans, type InflightEntry } from './inflight.ts'
+import { saveContinuity, transferringInput } from './continuityStore.ts'
+import { listFailoverTasks, recordFailoverTask } from './failover.ts'
+import { loadLifecycleConfig } from './index.ts'
 import { readAcceptance } from '../launch/acceptanceStore.ts'
 import { deliveryCompleted, deliveryLanded, deliveryProcessed } from '../transport/index.ts'
 import { processInflight, redeliveryMessage } from '../daemon/main.ts'
@@ -73,6 +76,79 @@ describe('inflight ledger (OC07)', () => {
     expect(listOrphanIdentities(state)).toEqual(['claude-bob'])
     expect(takeOrphans(state, 'claude-bob').map(e => e.id).sort()).toEqual(['old', 'pending'])
     expect(listOrphanIdentities(state)).toEqual([])
+  })
+})
+
+describe('Codex custody is per input, not per envelope or hosting watermark', () => {
+  const identity = 'codex-bob'
+  const a = '00000000-0000-4000-8000-000000000001', b = '00000000-0000-4000-8000-000000000002'
+  const codex = (over: Partial<InflightEntry>) => entry({ runtime: 'codex', identity, ...over })
+
+  test('a later or simultaneous terminal cannot clear an earlier interruption, including legacy ledger rows', () => {
+    recordInflight(state, codex({ id: 'legacy', ts: 1 }))
+    recordInflight(state, codex({ id: 'first', ts: 2, nativeDeliveryId: a }))
+    recordInflight(state, codex({ id: 'second', ts: 2, nativeDeliveryId: b }))
+    const completed = (e: InflightEntry) => e.nativeDeliveryId === b
+    const unfinished = () => unfinishedInflight(state, identity, { sessionToken: 'host:1', completed }).map(e => e.id)
+    expect(unfinished()).toEqual(['legacy', 'first'])
+    let extraScans = 0
+    const processed = () => { extraScans++; return true }
+    sweepInflight(state, identity, { sessionToken: () => 'host:1', processed, completed })
+    expect(readInflight(state, identity).map(e => e.id)).toEqual(['legacy', 'first'])
+    // A restarted sweeper without terminal evidence must not use processed as a substitute.
+    const died = () => sweepInflight(state, identity, { sessionToken: () => null, processed })
+    expect(died()).toBe(2)
+    expect(died()).toBe(0)
+    expect(extraScans).toBe(0)
+    expect(takeInterrupted(state, identity).map(e => e.id)).toEqual(['legacy', 'first'])
+    expect(takeOrphans(state, identity)).toEqual([])
+  })
+
+  test('manual closure is not a terminal; conflicting receipts stay pending even across self-fresh', () => {
+    recordInflight(state, codex({ id: 'work', ts: 1, nativeDeliveryId: a }))
+    recordInflight(state, codex({ id: 'manual', ts: 2, pendingDeliveryId: b }))
+    recordInflight(state, codex({ id: 'conflict', ts: 3, nativeDeliveryId: a, pendingDeliveryId: b }))
+    const checked: string[] = []
+    sweepInflight(state, identity, {
+      sessionToken: () => null, selfEndedToken: 'host:1', processed: e => e.id !== 'work',
+      acceptance: (id, e) => { checked.push('accept:' + e.id); return id === b ? 'rejected' : 'delivered' },
+      completed: e => { checked.push('terminal:' + e.id); return e.id !== 'work' },
+    })
+    expect(checked).toEqual(['terminal:work', 'accept:manual'])
+    expect(takeInterrupted(state, identity).map(e => e.id)).toEqual(['work'])
+    expect(readInflight(state, identity).map(e => e.id)).toEqual(['conflict'])
+    expect(unfinishedInflight(state, identity, { sessionToken: 'host:1', completed: () => true })).toHaveLength(1)
+    expect(takeOrphans(state, identity)).toEqual([])
+  })
+
+  test('acceptance remains in custody, then self-fresh settles only the started input', () => {
+    for (const id of [a, b]) recordInflight(state, codex({ nativeDeliveryId: id, pendingDeliveryId: id }))
+    const deps = { sessionToken: () => null, selfEndedToken: 'host:1', processed: (e: InflightEntry) => e.nativeDeliveryId === a }
+    expect(sweepInflight(state, identity, { ...deps, acceptance: () => 'pending' })).toBe(0)
+    expect(readInflight(state, identity)).toHaveLength(2)
+    expect(sweepInflight(state, identity, { ...deps, acceptance: () => 'delivered' })).toBe(1)
+    expect(takeInterrupted(state, identity).map(e => e.nativeDeliveryId)).toEqual([b])
+    expect(takeOrphans(state, identity)).toEqual([])
+  })
+
+  test('failover and continuity never take a duplicate compact envelope with another ID', () => {
+    const cfg = { ...loadLifecycleConfig({ HOME: root, IAPEER_ROOT: join(root, 'iapeer') }), stateDir: state }
+    const first = codex({ nativeDeliveryId: a }), second = codex({ nativeDeliveryId: b })
+    for (const e of [first, second, second]) {
+      recordFailoverTask(cfg, { ...e, acceptedAtMs: 1, failoverEligible: true })
+    }
+    const tasks = listFailoverTasks(cfg)
+    expect(tasks.map(t => t.nativeDeliveryId).sort()).toEqual([a, b])
+    expect(sameNativeInput(first, { rendered: first.rendered })).toBe(false)
+    expect(sameNativeInput(first, { ...first, pendingDeliveryId: b })).toBe(false)
+    expect(sameNativeInput(first, { ...first, rendered: 'different' })).toBe(false)
+    saveContinuity(cfg, { id: 'move', phase: 'closing', identity, cwd: first.cwd, old: 'host:1', inputSeq: 1, createdAt: 1,
+      absorbedMaintenance: [{ sessionToken: first.sessionToken, rendered: first.rendered, pendingDeliveryId: a }] })
+    expect(transferringInput(cfg, first)).toBe(true)
+    expect(transferringInput(cfg, second)).toBe(false)
+    for (const e of [first, second]) recordInflight(state, e)
+    settleFailoverInflight(state, tasks.find(t => t.nativeDeliveryId === a)!)
+    expect(readInflight(state, identity)).toEqual([second])
   })
 })
 

@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Codex inflight notices follow the receiving turn.** Check the local receipt,
+  native session and turn for each input. Repeated envelopes and subagent copies
+  no longer obscure a completed turn or settle interrupted work. Existing hosts
+  need no new supervisor protocol or state migration.
+
 - **Codex usage limits exclude the same account across peers.** A positively attributed
   ChatGPT usage refusal parks automatic endpoint selection until the stated reset, without
   inventing unfinished tasks or continuation nudges. Different users/accounts and unknown

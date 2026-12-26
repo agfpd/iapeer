@@ -27,15 +27,17 @@ function turn(turnId?: string) {
 // undefined: no matching input; unknown: present but no attributable terminal.
 // Parse only native user carriers, never a tool output quoting the envelope.
 export function codexCompletion(
-  tail: string, carries: (s: string) => boolean, afterMs?: number, beforeMs?: number,
+  tail: string | readonly object[], carries: (s: string) => boolean, afterMs?: number, beforeMs?: number,
 ): CodexCompletion | undefined {
   let t = turn()
   let result: CodexCompletion | undefined
   let previousTotal: number | undefined
-  for (const line of tail.split('\n')) {
-    if (!line.trim()) continue
-    let row
-    try { row = JSON.parse(line) } catch {
+  // Bound inputs already had their JSONL parsed and turn boundaries
+  // checked. Don't parse the entire 16 MiB evidence window twice.
+  for (const line of typeof tail === 'string' ? tail.split('\n') : tail) {
+    if (typeof line === 'string' && !line.trim()) continue
+    let row: any
+    try { row = typeof line === 'string' ? JSON.parse(line) : line } catch {
       if (t.matched) return unknown
       t.invalid = true
       continue

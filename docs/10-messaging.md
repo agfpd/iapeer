@@ -69,6 +69,18 @@ The key guarantee: `delivered` means the message actually landed in a live sessi
 
 ### Pending acceptance
 
+Codex records an optional private `codexInput` binding in the existing
+acceptance file: rollout path, file key and session ID, plus native input
+byte offset and turn ID when already observable. The busy queue can precede
+the user record. The sweep verifies the binding against native data and
+can derive it later from the original snapshot, including for older receipts.
+It saves the first proven turn of a still-running input in the ledger's
+optional `codexInput` field; later reads must agree with both bindings.
+Active ledger and failover references retain the receipt past normal cleanup.
+This does not change the supervisor protocol, sender acknowledgement or
+redelivery policy. [Inflight reconciliation](20-opencode.md) checks turn
+termination separately from acceptance and from task success.
+
 Once input may have reached Codex, a missing receipt is **unknown**, not a refusal. Before sending bytes the core writes a durable delivery record under the configured supervisor state directory. After the confirmation window, an uncertain send returns `ok:true, queued:true, queuedBy:"acceptance", acceptance:"pending", deliveryId:<id>`; the CLI exits zero and prints pending, not delivered. Older callers already stop retrying on success, so they do not need a new retry policy to avoid duplicate input. A caller receiving pending must not resend or execute fallback: the core owns resolution. This acknowledgement means durable custody, not native acceptance or task completion.
 
 The daemon reconciles these records after restart as well as during normal supervision, without pasting them again. Codex observes the hosted child’s unique open rollout concurrently with the final pre-paste readiness capture. It does not wait for enumeration: incomplete or late results cannot bind or retarget a delivery. A successful pin persists path, file identity and native session ID at the sending boundary. A replaced file, changed session ID or conflicting submission history cannot confirm a pinned delivery. For lazy, unavailable or legacy unbound snapshots, a unique new matching full history entry identifies the session; history alone is not ingestion. A same-directory sibling, quote or ambiguous session is insufficient. Writer exit at the Codex sending boundary transfers custody to pending, not immediate escalation; separately verified embedded receiver death retains its continuous five-second drain. A new native receipt resolves to `delivered`. Receiver death with no receipt is still `unresolved`, even with readable native files and `--no-daemon`: Codex can start processing before background persistence completes, and a crash can lose that evidence. The core sends a system event to the original caller and escalates uncertainty to the operator configured in `<IAPEER_ROOT>/alerts.json`, never asserting non-execution or automatically re-executing the task. The event contains `deliveryId`, outcome, recipient and original envelope. `failed` requires a proven refusal before paste (or a future authoritative native rejection); callers retain their normal automatic failure/fallback policy for such explicit refusals. Notifier-specific trigger fallback chains remain owned by notifier-runtime and must not treat unresolved events as failed tasks.

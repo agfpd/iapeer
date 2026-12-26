@@ -19,7 +19,8 @@ import { opencodeInputProof } from '../opencode/inputProof.ts'
 import type { OpencodeInputRef } from '../opencode/control.ts'
 import { readLimitPark } from '../lifecycle/limitpark.ts'
 import { listFailoverTasks, saveFailoverTask } from '../lifecycle/failover.ts'
-import { inflightAcceptanceId, readInflight, recordInflight, settleFailoverInflight, unfinishedInflight, type InflightEntry } from '../lifecycle/inflight.ts'
+import { inflightAcceptanceId, readInflight, recordInflight, sameNativeInput as sameInput, settleFailoverInflight, unfinishedInflight, type InflightEntry } from '../lifecycle/inflight.ts'
+import { matchesCodexReceipt } from '../transport/codexProof.ts'
 import { continuityIdentities, continuityOriginalPath, readContinuity, saveContinuity, saveContinuityOriginal, type Continuity } from '../lifecycle/continuityStore.ts'
 import { appendLifecycleEvent } from '../lifecycle/eventlog.ts'
 import { compactDoneBaseline, deliveryCompleted, deliveryLanded, deliveryProcessed, type RouteDeps } from '../transport/index.ts'
@@ -182,13 +183,6 @@ async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Pro
   }
 }
 
-function sameInput(a: Pick<InflightEntry, 'opencodeInput' | 'rendered'>, b?: Pick<InflightEntry, 'opencodeInput' | 'rendered'>): boolean {
-  if (!b) return false
-  return b.opencodeInput
-    ? a.opencodeInput?.messageID === b.opencodeInput.messageID && a.opencodeInput.launchID === b.opencodeInput.launchID && a.opencodeInput.sessionID === b.opencodeInput.sessionID
-    : a.rendered === b.rendered
-}
-
 function inChain(r: Continuity): boolean {
   return !r.workSinceDelivery && (r.phase === 'cancelled' ? !!r.previousChain :
     r.phase === 'delivered' && r.message !== undefined)
@@ -235,6 +229,7 @@ export async function beginContinuity(
         return err('park cancelled: input changed or completion unproven')
       if (previous?.phase === 'delivered' && previous.message !== undefined && previous.newHosting === old && !deliveryCompleted({
         ...addr, cwd: peer.cwd, opencodeInput: previous.opencodeInput, ts: previous.submittedAt ?? previous.createdAt, rendered: firstMessage(cfg, previous),
+        nativeDeliveryId: previous.deliveryId, sessionToken: previous.newHosting, supervisorRunDir: runDir(cfg, env),
       }, env)) return err('the previous continuation has not finished; nothing retired')
       const dir = runDir(cfg, env)
       const probe = (e: InflightEntry) => {
@@ -245,13 +240,8 @@ export async function beginContinuity(
         }
         if (e.runtime === 'claude') return lease.ready.nativeFile && e.nativeWindowStartMs !== undefined
           ? { ...e, file: lease.ready.nativeFile, afterMs: e.nativeWindowStartMs } : undefined
-        const id = e.nativeDeliveryId ?? e.pendingDeliveryId
-        const receipt = id && readAcceptance(dir, id)
-        // A recurring compact envelope can look identical in different native
-        // turns. The Codex receipt carries a unique marker and hosting token.
-        return receipt && receipt.identity === identity && receipt.token.trim() === old.slice(5) &&
-          receipt.status === 'delivered' && !receipt.resolution
-          ? { ...e, rendered: receipt.message, evidenceEnv: { ...env, CODEX_HOME: receipt.home } } : undefined
+        return e.nativeDeliveryId || e.pendingDeliveryId
+          ? { ...e, file: lease.ready.nativeFile, supervisorRunDir: dir } : undefined
       }
       const unfinished = unfinishedInflight(cfg.stateDir, identity, { sessionToken: old, completed: e => {
         // The OpenCode gate checked all structural submissions in this launch.
@@ -261,7 +251,7 @@ export async function beginContinuity(
            e.opencodeInput !== undefined && e.opencodeInput.messageID !== lease.ready.nativeCursor.outstandingID &&
            deliveryCompleted(e, env))
         const exact = probe(e)
-        return !!exact && deliveryCompleted(exact, 'evidenceEnv' in exact ? exact.evidenceEnv : env)
+        return !!exact && deliveryCompleted(exact, env)
       } })
       const receipts = listAcceptance(dir).filter(r => r.identity === identity &&
         r.token.trim().replace(/^host:/, '') === old.slice(5) && ['prepared', 'sending', 'pending', 'unresolved'].includes(r.status))
@@ -295,7 +285,7 @@ export async function beginContinuity(
         const acceptance = inflightAcceptanceId(e)
         const exact = probe(e)
         if ((acceptance && readAcceptance(dir, acceptance)?.status !== 'delivered') || !exact ||
-            !deliveryProcessed(exact, 'evidenceEnv' in exact ? exact.evidenceEnv : env)) {
+            !deliveryProcessed(exact, env)) {
           return err('unfinished input is not attributable to a started turn; nothing retired')
         }
       }
@@ -310,7 +300,9 @@ export async function beginContinuity(
         nativeCursor: lease.ready.nativeCursor, previousRefreshMs, previousChain: previous && inChain(previous),
         contextTokens: lease.ready.contextTokens,
         createdAt: Date.now(), phase: 'closing', message: input.message, format: 'v1', original,
-        absorbedMaintenance: unfinished.filter(e => e.caller.runtime === 'core').map(({ sessionToken, rendered, opencodeInput }) => ({ sessionToken, rendered, opencodeInput })) }
+        absorbedMaintenance: unfinished.filter(e => e.caller.runtime === 'core').map(
+          ({ sessionToken, rendered, opencodeInput, nativeDeliveryId, pendingDeliveryId }) =>
+            ({ sessionToken, rendered, opencodeInput, nativeDeliveryId, pendingDeliveryId })) }
       const started = hostStartedMs(identity, env, dir)
       if (started !== null) r.oldAgeMs = Math.max(0, r.createdAt - started)
       if (lease.ready.sessionStartedMs !== undefined) r.sessionAgeMs = Math.max(0, r.createdAt - lease.ready.sessionStartedMs)
@@ -323,10 +315,9 @@ export async function beginContinuity(
         const exact = probe(original)!
         if (addr.runtime === 'opencode' ? !lease.ready.lastUserID || lease.ready.lastUserID !== r.nativeCursor?.outstandingID : !lease.ready.nativeFile)
           return err('cannot bind this park to a native turn; nothing retired')
-        const evidence = 'evidenceEnv' in exact ? exact.evidenceEnv : env
         const bound = { ...exact, file: lease.ready.nativeFile }
         defer({ id: r.id, inputSeq: r.inputSeq, cursor: r.nativeCursor, file: bound.file,
-          completed: () => deliveryCompleted(bound, evidence, undefined, true) })
+          completed: () => deliveryCompleted(bound, env, undefined, true) })
         trace(cfg, env, r, 'awaiting-turn-end')
         return ok(r.id)
       }
@@ -410,17 +401,21 @@ export async function processContinuities(cfg: LifecycleConfig, env: Env, only?:
         if (next.phase === 'sending' || next.phase === 'uncertain') {
           const addr = parseSessionName(identity)!
           const dir = runDir(cfg, env)
-          const receipt = next.deliveryId ? readAcceptance(dir, next.deliveryId)
-            : addr.runtime === 'codex' ? listAcceptance(dir).find(r => r.identity === identity &&
-              r.message.startsWith(firstMessage(cfg, next) + '\n[iapeer deliveryId=')) : undefined
+          const probe = { ...addr, identity, sessionToken: next.newHosting, cwd: next.cwd,
+            ts: next.submittedAt ?? next.createdAt, rendered: firstMessage(cfg, next) }
+          const candidates = next.deliveryId ? [readAcceptance(dir, next.deliveryId)]
+            : addr.runtime === 'codex' ? listAcceptance(dir).filter(r =>
+              matchesCodexReceipt({ ...probe, nativeDeliveryId: r.id }, r)) : []
+          const receipt = candidates.length === 1 ? candidates[0] : undefined
           // The unique marker is appended to the actual input, not a generic
           // transcript mtime. No evidence is a reason to hold, never to replay.
           const found = addr.runtime === 'opencode'
             ? !!next.opencodeInput && opencodeInputProof(opencodePaths(addr.personality, { env }).dir, identity,
               next.opencodeInput, next.parkedFirstText ?? firstMessage(cfg, next)).landed
-            : receipt?.status === 'delivered' || deliveryLanded({
-            ...addr, cwd: next.cwd, ts: next.submittedAt ?? next.createdAt, rendered: firstMessage(cfg, next),
-          }, env)
+            : addr.runtime === 'codex'
+              ? receipt?.status === 'delivered' && !receipt.resolution &&
+                matchesCodexReceipt({ ...probe, nativeDeliveryId: next.deliveryId ?? receipt.id }, receipt)
+              : deliveryLanded(probe, env)
           const phase = found ? 'delivered' : 'uncertain'
           if (next.phase !== phase) {
             if (phase === 'delivered' && addr.runtime === 'opencode' && next.newHosting && next.opencodeInput) {

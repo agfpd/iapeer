@@ -52,6 +52,10 @@ success. A clean task_complete may also have a null last_agent_message: for
 an empty answer require matching completed AgentMessage and assistant message
 records (final_answer, same message ID) in that turn. A later turn cannot
 supply the missing evidence. Ambiguity is not success or authority to retry.
+For deliveries with a native Codex ID, refusal attribution also requires
+the accepting rollout and turn. A copied prompt in a child or a later
+refusal cannot claim the original task. This is an additional constraint,
+never a substitute for the independent no-work proof.
 
 Several messages may fail between detector sweeps. Endpoint health uses the newest
 error, but custody recovers each task's **own** native refusal by its unique input

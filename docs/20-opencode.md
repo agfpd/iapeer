@@ -230,7 +230,9 @@ process was SIGKILLed before any answer, and the fresh next session never saw it
   assistant record with a terminal `stop_reason`, or claude's own interrupt
   marker `[Request interrupted by user…]`; codex: `task_complete` or
   `turn_aborted`; opencode: a completed assistant message for it with a finish
-  other than `tool-calls`); a finished later message covers earlier ones. An
+  other than `tool-calls`). A later finished message does **not** cover an
+  earlier Codex input, even under the same hosting token. The sweep and
+  stop guard require the accepting native turn for each input. An
   operator interrupt is a finished turn, not a death (18.10: a turn the owner had
   stopped was reported «INTERRUPTED» when the session later died for another
   reason). A session that ends ITSELF (`self-fresh`) leaves a `<identity>.self-ended`
@@ -258,6 +260,19 @@ process was SIGKILLed before any answer, and the fresh next session never saw it
   Native acceptance followed by death without a completed turn is interrupted work,
   not grounds to execute that input again. Codex's write-ahead custody and receipt
   contract are described in [messaging](10-messaging.md).
+
+For Codex, the ledger's native delivery ID references the **local submission**
+receipt, not a forwarding service's correlation or original delivery ID. The
+receipt must agree with the endpoint, hosting generation, workspace and full
+input. Verify the first session metadata and the pinned file identity (or a
+unique post-baseline history binding for older unpinned receipts). An inherited
+subagent transcript is never the receiver, even if it copied the parent metadata,
+delivery ID and turn ID. Only an exact native user record past the baseline,
+between a named turn start and that same turn's terminal, settles the entry.
+Several inputs can share that turn, including inputs steered after it began.
+A competing match, missing receipt, conflicting pin, rotation or incomplete
+evidence is not completion. Unknown acceptance stays in reconciliation; death
+after native acceptance without proven completion is reported, never replayed.
 
 The real death cause is recorded too: the supervisor waits for the reap, so a
 SIGKILL is logged as `dead_signal=SIGKILL`, never as a clean exit 0.

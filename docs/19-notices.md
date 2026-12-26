@@ -501,7 +501,9 @@ and can continue on its assigned non-default endpoint. See [23](23-failover.md).
    reaped normally and step 3 resumes it.
 3. **Nudge.** Re-read the current registry before acting. A non-default park needs delivery
    provenance: a non-core caller explicitly addressed that runtime, the delivery belongs to the
-   limited hosting, and its turn had not completed before the limit. This provenance is captured
+   limited hosting, and its turn had not completed before the limit. For a native
+   Codex delivery the refusal must close that exact input's turn in the reporting
+   rollout. A later refusal on the same hosting is not authorization. This provenance is captured
    in the park from `<identity>.work-origin.json`; `<identity>.last-hosting` invalidates it even
    after a replacement hosting has already reaped. Pre-upgrade parks without it are unverified,
    not implicitly authorized. A stale

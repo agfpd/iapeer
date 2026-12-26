@@ -6,6 +6,14 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
 export interface ReceiptSnapshot { rollout?: string; rolloutKey?: string; rolloutId?: string; offsets: [string, number][]; historyOffset: number }
+/** Native receipt, not a success flag. Queue acceptance can precede turn assignment. */
+export interface CodexInputRef {
+  rollout: string
+  rolloutKey: string
+  rolloutId: string
+  inputOffset?: number
+  turnId?: string
+}
 export type AcceptanceStatus = 'prepared' | 'sending' | 'pending' | 'delivered' | 'failed' | 'unresolved' | 'rejected' | 'dismissed'
 export interface AcceptanceResolution {
   outcome: 'delivered' | 'failed' | 'dismissed'
@@ -14,6 +22,7 @@ export interface AcceptanceResolution {
   at: number
 }
 export interface AcceptanceRecord {
+  codexInput?: CodexInputRef
   deliveryOrigin?: DeliveryOrigin
   id: string
   identity: string

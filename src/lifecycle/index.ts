@@ -2210,6 +2210,7 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
       const actual = buildProcessAddress(deliveryRuntime, personality)
       if (peer) {
         const note = { deliveryOrigin: item.deliveryOrigin, identity: actual, personality, runtime: deliveryRuntime, cwd: peer.cwd, fifoOrderNs: item.fifoOrderNs,
+          nativeDeliveryId: result.deliveryId, pendingDeliveryId: result.acceptance === 'pending' ? result.deliveryId : undefined,
           sessionToken: hostSessionToken(actual, env), ts: acceptedAtMs, acceptedAtMs, sentAt: from.sentAt ?? new Date(acceptedAtMs).toISOString(),
           caller: { personality: from.fromPersonality, runtime: from.fromRuntime },
           message: item.failoverTaskId ? from.message.replace(new RegExp(`\\n\\[iapeer taskId=${item.failoverTaskId}\\]$`), '') : from.message,

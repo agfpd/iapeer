@@ -106,7 +106,8 @@ export function selectFailoverRuntime(cfg: Config, peer: PeerRecord, explicit?: 
 export function recordFailoverTask(cfg: Config, note: InflightNote): void {
   if (!note.failoverEligible || note.neverReplay) return
   const ts = note.acceptedAtMs ?? Date.now()
-  const id = createHash('sha256').update(JSON.stringify([note.identity, note.sessionToken, ts, note.rendered, ...(note.opencodeInput ? [note.opencodeInput.messageID] : [])])).digest('hex')
+  const submission = note.runtime === 'codex' ? note.nativeDeliveryId ?? note.pendingDeliveryId : note.opencodeInput?.messageID
+  const id = createHash('sha256').update(JSON.stringify([note.identity, note.sessionToken, ts, note.rendered, ...(submission ? [submission] : [])])).digest('hex')
   const path = join(taskDir(cfg), `${id}.json`)
   if (!existsSync(path)) saveFailoverTask(cfg, { ...note, id, ts, state: 'watching' })
 }

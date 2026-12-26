@@ -1,6 +1,8 @@
 import { readFileSync, statSync } from 'node:fs'
 import type { FailoverTask, ProviderFailure } from '../lifecycle/failover.ts'
 import { confirmNeedles, textCarriesAll } from '../transport/index.ts'
+import { hasCodexReceipt, nativeCodexProof } from '../transport/codexProof.ts'
+import { codexChildMeta as foreignMeta, codexUserEventCarries, codexUserRecordCarries } from '../launch/codexTurn.ts'
 import { readSessionSlices } from './sessionfiles.ts'
 import { readJournalTail } from '../opencode/journal.ts'
 
@@ -15,12 +17,57 @@ function codexInput(r: any): unknown {
   if (r.payload?.type === 'item_completed' && r.payload.item?.type === 'UserMessage') return r.payload.item.content
 }
 
+type TaskInput = Pick<FailoverTask, 'runtime' | 'rendered' | 'nativeDeliveryId' | 'pendingDeliveryId'>
+
+/** The endpoint's newest detector event is an upper bound, not evidence of
+ * which task died. Recover a positive native refusal at the exact receiving
+ * terminal, in addition to (not instead of) the event input used by the
+ * no-work proof. A bounded tail can identify custody, never authorize replay. */
+function boundCodexRefusal(task: FailoverTask, newest: ProviderFailure, env: NodeJS.ProcessEnv, fullText?: string) {
+  if (!newest.file || newest.runtime !== 'codex' || newest.personality !== task.personality) return
+  try {
+    const proof = nativeCodexProof({ ...task, file: newest.file }, env)
+    if (!proof?.terminal || proof.success || proof.rolloutId !== newest.sessionId) return
+    const at = proof.terminalAtMs
+    if (at === undefined || !(at >= task.ts && at <= newest.atMs)) return
+    const slice = fullText === undefined ? readSessionSlices(newest.file, EVIDENCE_BYTES) : { tail: fullText, head: '' }
+    if (!slice?.tail.endsWith('\n')) return
+    const text = slice.head ? slice.tail.slice(slice.tail.indexOf('\n') + 1) : slice.tail
+    const lines = text.trim().split('\n')
+    const rows = lines.map(l => JSON.parse(l))
+    if (rows.some(foreignMeta) || (slice.head && foreignMeta(JSON.parse(slice.head)))) return
+    // completed_at can have only whole-second precision. A detector record
+    // with two candidate terminals cannot select one by timestamp alone.
+    const ends = rows.filter(r => r.type === 'event_msg' && r.payload?.type === 'task_complete' &&
+      (typeof r.payload.completed_at === 'number' ? r.payload.completed_at * 1000 : Date.parse(r.timestamp)) === at)
+    if (ends.length !== 1 || ends[0].payload.turn_id !== proof.turnId) return
+    const end = rows.indexOf(ends[0])
+    const start = rows.slice(0, end).findLastIndex(r => r.type === 'event_msg' &&
+      ['task_started', 'turn_aborted', 'task_complete'].includes(r.payload?.type))
+    if (start < 0 || rows[start].payload.type !== 'task_started' || rows[start].payload.turn_id !== proof.turnId) return
+    const input = rows.findIndex((r, i) => i > start && i < end && codexUserEventCarries(r, proof.message))
+    const response = rows.findIndex((r, i) => i > start && i < end && codexUserRecordCarries(r, proof.message))
+    if (input < 0 || response < 0) return
+    // Keep the original cumulative usage baseline for the refusal fingerprint.
+    // Neither a null answer nor an unsuccessful terminal proves a refusal.
+    if (rows.some((r, i) => i < start && r.payload?.rate_limits?.rate_limit_reached_type != null &&
+      Date.parse(r.timestamp) === at)) return // a detector event from another turn at the same instant
+    const raw = parseCodexRollout(lines.slice(0, end + 1).join('\n'), at - 1, slice.head)
+    if (!raw || raw.atMs !== at || raw.sessionId !== proof.rolloutId) return
+    const failure = at === newest.atMs ? newest : { ...newest, ...raw }
+    // If the native response_item came before its event mirror, no work may
+    // have intervened between them either.
+    return { failure, input: Math.min(input, response) }
+  } catch { return }
+}
+
 /** A sweep reports only the newest refusal. Several messages can have failed
  * between sweeps; recover EACH input's own native refusal, never overwrite its
  * custody with another turn's later error. */
-export function failureForTask(task: FailoverTask, newest: ProviderFailure): ProviderFailure | undefined {
+export function failureForTask(task: FailoverTask, newest: ProviderFailure, env: NodeJS.ProcessEnv = process.env): ProviderFailure | undefined {
   if (task.ts > newest.atMs || !newest.file) return
-  if (failureContainsTask(task, newest)) return newest
+  if (hasCodexReceipt(task)) return boundCodexRefusal(task, newest, env)?.failure
+  if (failureContainsTask(task, newest, env)) return newest
   const slices = opencodeEvidence(newest) ? { tail: readJournalTail(newest.file, EVIDENCE_BYTES).text, head: '' } : readSessionSlices(newest.file, EVIDENCE_BYTES)
   if (!slices?.tail.endsWith('\n')) return
   let text = slices.tail
@@ -38,19 +85,25 @@ export function failureForTask(task: FailoverTask, newest: ProviderFailure): Pro
         : task.runtime === 'opencode' && r.type === 'session.error' ? parseOpencodeJournal(JSON.stringify(r), task.ts - 1) : null
     if (!raw || raw.atMs !== at) continue
     const candidate = { ...newest, ...raw, sessionId: raw.sessionId ?? newest.sessionId, personality: task.personality, runtime: newest.runtime, file: newest.file }
-    if (failureContainsTask(task, candidate)) return candidate
+    if (failureContainsTask(task, candidate, env)) return candidate
   }
 }
 
-export function failureContainsTask(task: FailoverTask, failure: ProviderFailure): boolean {
+export function failureContainsTask(task: FailoverTask, failure: ProviderFailure, env: NodeJS.ProcessEnv = process.env): boolean {
   if (!failure.file || failure.runtime !== task.runtime || failure.personality !== task.personality) return false
+  if (hasCodexReceipt(task)) {
+    const bound = boundCodexRefusal(task, failure, env)
+    return !!bound && bound.failure.atMs === failure.atMs
+  }
   try {
     const needles = confirmNeedles(task.rendered)
     let text: string
     if (opencodeEvidence(failure)) text = readJournalTail(failure.file, EVIDENCE_BYTES).text // line-aligned
     else {
       const oversized = statSync(failure.file).size > EVIDENCE_BYTES
-      const slice = oversized ? readSessionSlices(failure.file, EVIDENCE_BYTES)?.tail ?? '' : readFileSync(failure.file, 'utf8')
+      const slices = oversized ? readSessionSlices(failure.file, EVIDENCE_BYTES) : undefined
+      if (task.runtime === 'codex' && slices?.head && foreignMeta(JSON.parse(slices.head))) return false
+      const slice = oversized ? slices?.tail ?? '' : readFileSync(failure.file, 'utf8')
       // A tail can prove that this refusal belongs to this input, but cannot prove
       // absence of work. That distinction permits review of a long session without
       // ever treating a truncated read as permission to replay its original task.
@@ -58,6 +111,7 @@ export function failureContainsTask(task: FailoverTask, failure: ProviderFailure
     }
     if (!text.endsWith('\n')) return false
     const rows = text.trim().split('\n').map(l => JSON.parse(l))
+    if (task.runtime === 'codex' && rows.some(foreignMeta)) return false
     if (task.runtime === 'opencode') {
       const input = opencodeInput(rows, needles, failure.sessionId)
       if (!input) return false
@@ -103,13 +157,13 @@ export function failureContainsTask(task: FailoverTask, failure: ProviderFailure
 
 /** Positive proof only. A bounded read must include the actual input and the native
  * refusal. Any intervening model work or competing input makes replay ambiguous. */
-export function refusedBeforeWork(task: FailoverTask, failure: ProviderFailure): boolean {
-  return refusalReviewReason(task, failure) === undefined
+export function refusedBeforeWork(task: FailoverTask, failure: ProviderFailure, env: NodeJS.ProcessEnv = process.env): boolean {
+  return refusalReviewReason(task, failure, env) === undefined
 }
-export function refusedBeforeWorkInText(text: string, task: Pick<FailoverTask, 'runtime' | 'rendered'>, failure: Pick<ProviderFailure, 'atMs' | 'sessionId'>): boolean {
+export function refusedBeforeWorkInText(text: string, task: TaskInput, failure: Pick<ProviderFailure, 'atMs' | 'sessionId'>): boolean {
   return refusalReviewReasonInText(text, task, failure) === undefined
 }
-export function refusalReviewReason(task: FailoverTask, failure: ProviderFailure): string | undefined {
+export function refusalReviewReason(task: FailoverTask, failure: ProviderFailure, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (!failure.file || task.runtime !== failure.runtime || task.personality !== failure.personality || task.ts > failure.atMs) return 'evidence-mismatch'
   try {
     if (opencodeEvidence(failure)) {
@@ -118,10 +172,22 @@ export function refusalReviewReason(task: FailoverTask, failure: ProviderFailure
       return j.complete ? refusalReviewReasonInText(j.text, task, failure) : 'oversized-evidence'
     }
     if (statSync(failure.file).size > EVIDENCE_BYTES) return 'oversized-evidence'
-    return refusalReviewReasonInText(readFileSync(failure.file, 'utf8'), task, failure)
+    const text = readFileSync(failure.file, 'utf8')
+    if (hasCodexReceipt(task)) {
+      if (Buffer.byteLength(text) > EVIDENCE_BYTES) return 'oversized-evidence'
+      const bound = boundCodexRefusal(task, failure, env, text)
+      if (!bound || bound.failure.atMs !== failure.atMs) return 'native-refusal-mismatch'
+      // Keep the original event-based proof as well: moving the boundary
+      // to a response_item can only add a reason for review, never erase one.
+      return noWorkReason(text, task, failure, bound.input) ?? noWorkReason(text, task, failure)
+    }
+    return refusalReviewReasonInText(text, task, failure)
   } catch { return 'unreadable-evidence' }
 }
-export function refusalReviewReasonInText(text: string, task: Pick<FailoverTask, 'runtime' | 'rendered'>, failure: Pick<ProviderFailure, 'atMs' | 'sessionId'>): string | undefined {
+export function refusalReviewReasonInText(text: string, task: TaskInput, failure: Pick<ProviderFailure, 'atMs' | 'sessionId'>): string | undefined {
+  return hasCodexReceipt(task) ? 'missing-native-binding' : noWorkReason(text, task, failure)
+}
+function noWorkReason(text: string, task: TaskInput, failure: Pick<ProviderFailure, 'atMs' | 'sessionId'>, boundInput?: number): string | undefined {
   if (!text.endsWith('\n') || !['claude', 'codex', 'opencode'].includes(task.runtime)) return 'incomplete-or-unsupported-evidence'
   const needles = confirmNeedles(task.rendered)
   if (!needles.length || needles.some(n => !n)) return 'missing-task-marker'
@@ -150,7 +216,8 @@ export function refusalReviewReasonInText(text: string, task: Pick<FailoverTask,
   }
   const carries = (v: unknown) => { const all = strings(v); return needles.every(n => all.some(t => textCarriesAll(t, [n]))) }
   const textInput = (v: unknown) => typeof v === 'string' || Array.isArray(v) && v.every(p => p?.type === 'text')
-  const input = rows.findIndex(r => task.runtime === 'claude'
+  if (task.runtime === 'codex' && rows.some(foreignMeta)) return 'native-session-mismatch'
+  const input = boundInput ?? rows.findIndex(r => task.runtime === 'claude'
     ? !r.isSidechain && (r.type === 'user' && textInput(r.message?.content) && carries(r.message.content)
       || r.type === 'attachment' && r.attachment?.type === 'queued_command' && carries(r.attachment.prompt))
     : carries(codexInput(r)))

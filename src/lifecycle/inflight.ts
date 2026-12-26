@@ -11,12 +11,15 @@
 //
 // Files under cfg.stateDir: `<identity>.inflight.jsonl` (append) and `<identity>.orphans.jsonl`.
 import type { OpencodeInputRef } from '../opencode/control.ts'
+import type { CodexInputRef } from '../launch/acceptanceStore.ts'
 import { isDeliveryUuid, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { appendFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 
 export interface InflightEntry {
+  /** The sweep freezes a late turn assignment while the input is still running. */
+  codexInput?: CodexInputRef
   opencodeInput?: OpencodeInputRef
   /** Exact native submission receipt (even when it was not pending). */
   nativeDeliveryId?: string
@@ -108,11 +111,26 @@ export function readInflight(stateDir: string, identity: string): InflightEntry[
   return readJsonl(inflightPath(stateDir, identity))
 }
 
+type NativeInput = Pick<InflightEntry, 'rendered' | 'opencodeInput' | 'nativeDeliveryId' | 'pendingDeliveryId'>
+export type HostedInput = NativeInput & Pick<InflightEntry, 'sessionToken'>
+
+function conflictingIds(e: NativeInput): boolean {
+  return e.pendingDeliveryId !== undefined && e.nativeDeliveryId !== undefined && e.pendingDeliveryId !== e.nativeDeliveryId
+}
+
+/** Compare within a hosting. Equal compact envelopes can represent different submissions.
+ * A pending ID and the final native ID name the same input, never two alternatives. */
+export function sameNativeInput(a: NativeInput, b?: NativeInput): boolean {
+  if (!b) return false
+  const x = a.opencodeInput, y = b.opencodeInput
+  if (x || y) return !!x && !!y && x.launchID === y.launchID && x.sessionID === y.sessionID && x.messageID === y.messageID
+  return a.rendered === b.rendered && !conflictingIds(a) && !conflictingIds(b) &&
+    (a.nativeDeliveryId ?? a.pendingDeliveryId) === (b.nativeDeliveryId ?? b.pendingDeliveryId)
+}
+
 /** A durable failover claim takes custody before retiring the old hosting. */
-export function settleFailoverInflight(stateDir: string, note: { identity: string; sessionToken: string | null; rendered: string; opencodeInput?: OpencodeInputRef }): void {
-  const match = (e: InflightEntry) => e.sessionToken === note.sessionToken && (note.opencodeInput
-    ? e.opencodeInput?.messageID === note.opencodeInput.messageID && e.opencodeInput.launchID === note.opencodeInput.launchID
-    : e.rendered === note.rendered)
+export function settleFailoverInflight(stateDir: string, note: HostedInput & { identity: string }): void {
+  const match = (e: InflightEntry) => e.sessionToken === note.sessionToken && sameNativeInput(e, note)
   for (const path of [inflightPath(stateDir, note.identity), orphansPath(stateDir, note.identity), interruptedPath(stateDir, note.identity)]) {
     writeJsonl(path, readJsonl(path).filter(e => !match(e)))
   }
@@ -120,7 +138,7 @@ export function settleFailoverInflight(stateDir: string, note: { identity: strin
 
 export interface InflightSweepDeps {
   transferring?: (e: InflightEntry) => boolean
-  acceptance?: (id: string) => string | undefined
+  acceptance?: (id: string, entry: InflightEntry) => string | undefined
   /** Hosting token of a session that ENDED ITSELF (self-fresh) — its started entries are settled, not
    *  reported interrupted. Absent → none. */
   selfEndedToken?: string | null
@@ -128,7 +146,7 @@ export interface InflightSweepDeps {
   sessionToken: (identity: string) => string | null
   /** Did the receiving session answer this entry? */
   processed: (entry: InflightEntry) => boolean
-  /** Did the turn this entry started FINISH? Absent → processed counts as finished (legacy). */
+  /** Did the turn this entry started FINISH? Only non-Codex legacy callers may omit this. */
   completed?: (entry: InflightEntry) => boolean
   /** Did the entry land in the session at all? Only consulted for `unconfirmed` entries. */
   landed?: (entry: InflightEntry) => boolean
@@ -155,49 +173,44 @@ export function sweepInflight(stateDir: string, identity: string, deps: Inflight
       return false
     }
   }
-  // A session works its input in order: a FINISHED turn for a later message means every earlier one
-  // OF THE SAME SESSION was handled too (bounds the ledger when a turn-end record is missed). Strictly
+  // Never infer Codex completion from ordering: a later turn can follow an interrupted one in
+  // the same hosting. Ordered runtimes retain their prior finished-through shortcut. Strictly
   // per session token: a turn finished in a NEW session says nothing about a dead session's queue —
   // that cross-session shortcut silently dropped A and B in 0.4.122 (linus OC07 regression).
   const finishedUpTo = new Map<string, number>()
-  const finished = new Set<string>()
+  const finished = new Set<InflightEntry>()
+  const acceptance = new Map<InflightEntry, string | undefined>()
   const sessionKey = (e: InflightEntry) => e.sessionToken ?? '∅'
   for (const e of entries) {
     const acceptanceId = inflightAcceptanceId(e)
-    if (acceptanceId && !['delivered', 'failed', 'rejected'].includes(deps.acceptance?.(acceptanceId) ?? '')) continue
-    if (safe(deps.completed, e, false) || (!deps.completed && safe(deps.processed, e, false))) {
-      finished.add(e.id)
-      finishedUpTo.set(sessionKey(e), Math.max(finishedUpTo.get(sessionKey(e)) ?? -Infinity, e.ts))
+    if (e.runtime === 'codex' && conflictingIds(e)) { acceptance.set(e, undefined); continue }
+    if (acceptanceId) {
+      const status = deps.acceptance?.(acceptanceId, e)
+      acceptance.set(e, status)
+      if (status !== 'delivered') continue // operator closure is not a native terminal
+    }
+    if (safe(deps.completed, e, false) || (!deps.completed && e.runtime !== 'codex' && safe(deps.processed, e, false))) {
+      finished.add(e)
+      if (e.runtime !== 'codex') finishedUpTo.set(sessionKey(e), Math.max(finishedUpTo.get(sessionKey(e)) ?? -Infinity, e.ts))
     }
   }
   for (const e of entries) {
     if (deps.transferring?.(e)) { keep.push(e); continue }
-    const acceptanceId = inflightAcceptanceId(e)
-    if (acceptanceId) {
-      const status = deps.acceptance?.(acceptanceId)
+    if (acceptance.has(e)) {
+      const status = acceptance.get(e)
       if (status === 'failed' || status === 'rejected') continue // reconciler owns fallback
       if (status !== 'delivered') { keep.push(e); continue }
     }
-    if (finished.has(e.id) || (!e.opencodeInput && e.ts < (finishedUpTo.get(sessionKey(e)) ?? -Infinity))) continue
-    const done = safe(deps.processed, e, false)
-    if (done) {
-      // Answered but its turn did not finish: live → still working; gone → INTERRUPTED (side effects
-      // may have happened — never redelivered, the sender is told).
-      if (current !== null && current === e.sessionToken) keep.push(e)
-      else if (deps.selfEndedToken && e.sessionToken === deps.selfEndedToken) continue // the peer ended it itself
-      else interrupted.push(e)
-      continue
-    }
-    // Codex native acceptance forbids replay, even if the receiving turn never answered. A
-    // pending paste is owned above; after acceptance, death means interrupted work, not a retry.
-    if (e.runtime === 'codex' || acceptanceId || e.neverReplay) {
-      if (current !== null && current === e.sessionToken) keep.push(e)
-      else interrupted.push(e)
-      continue
-    }
-    if (current !== null && current === e.sessionToken) {
-      keep.push(e)
-    } else orphaned.push(e)
+    if (finished.has(e) || (e.runtime !== 'codex' && !e.opencodeInput && e.ts < (finishedUpTo.get(sessionKey(e)) ?? -Infinity))) continue
+    if (current !== null && current === e.sessionToken) { keep.push(e); continue }
+    // Codex acceptance forbids replay even if the turn never answered. Avoid a second native
+    // scan unless a self-fresh marker could settle an input that actually started.
+    const selfEnded = !!deps.selfEndedToken && e.sessionToken === deps.selfEndedToken
+    const neverReplay = e.runtime === 'codex' || acceptance.has(e) || e.neverReplay
+    const started = (!neverReplay || selfEnded) && safe(deps.processed, e, false)
+    if (selfEnded && started) continue
+    if (started || neverReplay) interrupted.push(e)
+    else orphaned.push(e)
   }
   writeJsonl(inflightPath(stateDir, identity), keep)
   if (orphaned.length) for (const o of orphaned) appendFileSync(orphansPath(stateDir, identity), JSON.stringify(o) + '\n', { mode: 0o600 })
@@ -285,8 +298,8 @@ export interface UnfinishedTurnDeps {
  * The deliveries the core accepted into the CURRENT live session whose turn has not finished — the
  * work a manual stop/new would destroy (restart-kills-inflight, 04.11: an operator stop+start one
  * second after a confirmed delivery killed the running turn). Read-only: the sweep stays the only
- * ledger writer. Same per-session ordering shortcut as the sweep: a later finished turn of the same
- * session covers earlier entries. An entry still in acceptance custody (pending paste) counts as
+ * ledger writer. As in the sweep, a later finished turn never covers an earlier Codex input.
+ * An entry still in acceptance custody (pending paste) counts as
  * unfinished — the delivery itself is in progress.
  */
 export function unfinishedInflight(stateDir: string, identity: string, deps: UnfinishedTurnDeps): InflightEntry[] {
@@ -294,20 +307,20 @@ export function unfinishedInflight(stateDir: string, identity: string, deps: Unf
   const mine = readInflight(stateDir, identity).filter(e => e.sessionToken === deps.sessionToken)
   const done = (e: InflightEntry): boolean => {
     try {
-      return deps.completed(e)
+      return !(e.runtime === 'codex' && conflictingIds(e)) && deps.completed(e)
     } catch {
       return false
     }
   }
   let finishedUpTo = -Infinity
-  const finished = new Set<string>()
+  const finished = new Set<InflightEntry>()
   for (const e of mine) {
     if (done(e)) {
-      finished.add(e.id)
-      finishedUpTo = Math.max(finishedUpTo, e.ts)
+      finished.add(e)
+      if (e.runtime !== 'codex') finishedUpTo = Math.max(finishedUpTo, e.ts)
     }
   }
-  return mine.filter(e => !finished.has(e.id) && e.ts >= finishedUpTo)
+  return mine.filter(e => !finished.has(e) && (e.runtime === 'codex' || e.ts >= finishedUpTo))
 }
 
 /**

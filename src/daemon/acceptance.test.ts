@@ -9,6 +9,9 @@ import { processAcceptance } from './acceptance.ts'
 import { ok } from '../core/errors.ts'
 import { NoticeBoard } from './notices.ts'
 import { continuationHeader } from '../codec/continuation.ts'
+import { loadLifecycleConfig } from '../lifecycle/index.ts'
+import { recordInflight, settleFailoverInflight } from '../lifecycle/inflight.ts'
+import { saveFailoverTask } from '../lifecycle/failover.ts'
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'iap-acceptance-test-')))
@@ -40,6 +43,44 @@ test('delayed native input resolves durable pending after restart with no second
     expect(x.sent.length).toBe(1)
   } finally { rmSync(x.root, { recursive: true, force: true }) }
 })
+test('restart after seven days: retain receipts until inflight and active failover release their exact IDs', async () => {
+  const x = fixture()
+  try {
+    const cfg = loadLifecycleConfig({ HOME: x.root, IAPEER_ROOT: join(x.root, 'isolated-state') })
+    mkdirSync(cfg.stateDir, { recursive: true })
+    const opts = { ...x.opts, cfg, now: 8 * 24 * 3600_000 }
+    const fast = x.r.id, late = randomUUID(), watching = randomUUID(), unused = randomUUID()
+    const read = (id: string) => readAcceptance(opts.runDir, id)
+    for (const id of [fast, late, watching, unused]) writeAcceptance(opts.runDir, {
+      ...x.r, id, status: 'delivered', managed: id === late, callerNotice: 'sent',
+    })
+    const base = {
+      identity: x.r.identity, runtime: 'codex', personality: 'receiver', cwd: x.r.cwd,
+      sessionToken: 'host:' + x.r.token, ts: 1000, sentAt: '12:00:00', message: 'do once',
+      rendered: x.r.message, caller: { personality: 'sender', runtime: 'notifier' },
+    }
+    const first = { ...base, id: 'one', nativeDeliveryId: fast }
+    const second = { ...base, id: 'two', pendingDeliveryId: late }
+    recordInflight(cfg.stateDir, first)
+    recordInflight(cfg.stateDir, second)
+    const task = { ...base, id: 'a'.repeat(64), nativeDeliveryId: watching }
+    saveFailoverTask(cfg, { ...task, state: 'watching' })
+    await processAcceptance(opts)
+    expect(read(unused)).toBeNull()
+    for (const id of [fast, late, watching]) expect(read(id)?.status).toBe('delivered')
+    settleFailoverInflight(cfg.stateDir, first)
+    settleFailoverInflight(cfg.stateDir, second)
+    await processAcceptance(opts)
+    expect(read(fast)).toBeNull()
+    expect(read(late)).toBeNull()
+    expect(read(watching)?.status).toBe('delivered')
+    saveFailoverTask(cfg, { ...task, state: 'finished' })
+    await processAcceptance(opts)
+    expect(read(watching)).toBeNull()
+    expect(x.sent).toHaveLength(0)
+  } finally { rmSync(x.root, { recursive: true, force: true }) }
+})
+
 test('a continuation quoting a full IAP input does not send acceptance or resolution to the quoted sender', async () => {
   const x = fixture()
   try {
