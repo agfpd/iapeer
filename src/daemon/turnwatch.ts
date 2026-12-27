@@ -61,7 +61,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { LifecycleConfig } from '../lifecycle/index.ts'
 import { appendTurnEvent } from './turnslog.ts'
-import { type CodexOwner, codexRolloutOwner, readClaudeSessionCwd, readCodexWatch, readSessionSlices } from './sessionfiles.ts'
+import { type CodexOwner, type DialogWatchScope, dialogWatch, codexRolloutOwner, readClaudeSessionCwd, readCodexWatch, readSessionSlices } from './sessionfiles.ts'
 
 /** A Codex start can be buried under megabytes of tool output at cold seed. */
 const TAIL_BYTES = 128 * 1024
@@ -204,6 +204,12 @@ function key(personality: string, runtime: string): string {
  */
 export class ActivityBoard {
   private readonly states = new Map<string, TurnState>()
+  private readonly selections = new Map<string, string>()
+
+  selectCodexRoot(personality: string, epoch: string) {
+    if (this.selections.get(personality) !== epoch) this.states.delete(key(personality, 'codex'))
+    this.selections.set(personality, epoch)
+  }
 
   /** Record an observation. Returns the PREVIOUS state, so the caller can log only real
    *  transitions rather than one line per sweep. */
@@ -287,11 +293,11 @@ export function resolveTurnWatchPaths(env: NodeJS.ProcessEnv): TurnWatchPaths {
   const home = env.HOME?.trim() || ''
   return {
     claudeProjectsDir: env.IAPEER_CLAUDE_PROJECTS_DIR?.trim() || join(home, '.claude', 'projects'),
-    codexSessionsDir: env.IAPEER_CODEX_SESSIONS_DIR?.trim() || join(home, '.codex', 'sessions'),
+    codexSessionsDir: env.IAPEER_CODEX_SESSIONS_DIR?.trim() || join(env.CODEX_HOME || join(home, '.codex'), 'sessions'),
   }
 }
 
-export interface TurnScanDeps extends TurnWatchPaths {
+export interface TurnScanDeps extends TurnWatchPaths, DialogWatchScope {
   /** personality ← cwd. Built from the registry by the composition point. */
   peerByCwd: (cwd: string) => string | undefined
 }
@@ -302,7 +308,7 @@ export interface TurnObservation extends TurnState {
 }
 
 /** One sweep: the turn state of every peer session file touched since `sinceMs`. */
-export function scanTurnStates(deps: TurnScanDeps, sinceMs: number): TurnObservation[] {
+export function scanTurnStates(deps: TurnScanDeps, sinceMs: number, board?: ActivityBoard): TurnObservation[] {
   const floor = sinceMs - SCAN_OVERLAP_MS
   const out: TurnObservation[] = []
   const push = (st: TurnState | null, runtime: 'claude' | 'codex'): void => {
@@ -319,8 +325,14 @@ export function scanTurnStates(deps: TurnScanDeps, sinceMs: number): TurnObserva
       if (cwd && state) push({ ...state, cwd }, 'claude')
     }
   }
+  const scope = dialogWatch(deps, (peer, b) => board?.selectCodexRoot(peer, b ? b.generation + ':' + b.epoch : ''))
   for (const file of changedJsonl(deps.codexSessionsDir, floor, CODEX_WALK_DEPTH)) {
-    push(readCodexWatch(file, TAIL_BYTES, lastCodexBoundary, CODEX_TURN_BUDGET), 'codex')
+    const b = scope.get(file)
+    if (b === null) continue
+    const st = readCodexWatch(b?.path ?? file, TAIL_BYTES, lastCodexBoundary, CODEX_TURN_BUDGET, b)
+    if (!st) continue
+    const personality = b?.peer ?? deps.peerByCwd(st.cwd)
+    if (personality && (b || !scope.managed.has(personality))) out.push({ ...st, personality, runtime: 'codex' })
   }
   return out
 }
@@ -343,7 +355,7 @@ export function turnWatchTick(deps: TurnWatchDeps, sinceMs: number): { transitio
   const startedMs = now()
   let transitions = 0
   try {
-    for (const o of scanTurnStates(deps, sinceMs)) {
+    for (const o of scanTurnStates(deps, sinceMs, deps.board)) {
       const prev = deps.board.set(o.personality, o.runtime, { state: o.state, atMs: o.atMs, cwd: o.cwd })
       // Only a genuine change is an event. Without this the 3 s sweep would write a line per
       // pass per peer and bury the log it is supposed to make readable.
@@ -409,6 +421,8 @@ export function startTurnWatch(cfg: LifecycleConfig, board: ActivityBoard, opts:
           ...paths,
           board,
           logDir: cfg.eventLogDir,
+          dialogPeers: rows,
+          supervisorRunDir: cfg.supervisorRunDir,
           env,
           now,
           onError: opts.onError,

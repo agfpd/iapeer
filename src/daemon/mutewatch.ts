@@ -78,7 +78,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { LifecycleConfig } from '../lifecycle/index.ts'
 import type { NoticeBoard } from './notices.ts'
-import { type CodexOwner, codexRolloutOwner, readClaudeSessionCwd, readCodexWatch, readSessionSlices } from './sessionfiles.ts'
+import { type CodexOwner, type DialogWatchScope, dialogWatch, codexRolloutOwner, readClaudeSessionCwd, readCodexWatch, readSessionSlices } from './sessionfiles.ts'
 import { endpointPrivateDir } from '../storage/index.ts'
 import { readOpencodeState } from '../opencode/journal.ts'
 
@@ -233,8 +233,8 @@ export function codexNativeErrorType(value: unknown): string | undefined {
   return `${kind}${typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? `:${status}` : ''}`
 }
 
-export function parseCodexRollout(text: string, sinceMs: number, head = ''): RawDetection | null {
-  const owner = codexRolloutOwner(head || text)
+export function parseCodexRollout(text: string, sinceMs: number, head = '', dialogRoot?: string): RawDetection | null {
+  const owner = codexRolloutOwner(head || text, dialogRoot)
   return owner && codexRefusal(text, sinceMs, owner)
 }
 
@@ -490,7 +490,7 @@ export interface MuteWatchPaths {
   codexSessionsDir: string
 }
 
-export interface ScanDeps extends MuteWatchPaths {
+export interface ScanDeps extends MuteWatchPaths, DialogWatchScope {
   /** personality ← cwd. Built from the registry by the composition point. */
   peerByCwd: (cwd: string) => string | undefined
   /** OpenCode endpoints: personality → its journal (core-owned private dir; docs/20). Optional:
@@ -541,7 +541,7 @@ export function resolveMuteWatchPaths(env: NodeJS.ProcessEnv): MuteWatchPaths {
   const home = env.HOME?.trim() || ''
   return {
     claudeProjectsDir: env.IAPEER_CLAUDE_PROJECTS_DIR?.trim() || join(home, '.claude', 'projects'),
-    codexSessionsDir: env.IAPEER_CODEX_SESSIONS_DIR?.trim() || join(home, '.codex', 'sessions'),
+    codexSessionsDir: env.IAPEER_CODEX_SESSIONS_DIR?.trim() || join(env.CODEX_HOME || join(home, '.codex'), 'sessions'),
   }
 }
 
@@ -549,10 +549,12 @@ export function resolveMuteWatchPaths(env: NodeJS.ProcessEnv): MuteWatchPaths {
 export function scanMuteEvents(deps: ScanDeps, sinceMs: number): MuteDetection[] {
   const floor = sinceMs - SCAN_OVERLAP_MS
   const out: MuteDetection[] = []
-  const push = (raw: RawDetection | null, runtime: 'claude' | 'codex', file: string): void => {
+  const scope = dialogWatch(deps)
+  const push = (raw: RawDetection | null, runtime: 'claude' | 'codex', file: string, pinnedPeer?: string): void => {
     if (!raw) return
-    const personality = deps.peerByCwd(raw.cwd)
+    const personality = pinnedPeer ?? deps.peerByCwd(raw.cwd)
     if (!personality) return // not a peer's session (a human's own shell) — never notify
+    if (runtime === 'codex' && !pinnedPeer && scope.managed.has(personality)) return
     const { refusalMessage, ...det } = raw
     if (runtime === 'codex' && det.resetsAtMs === undefined) {
       // Own windows stale (resumed session, first call refused): ask the account, then the runtime's text.
@@ -578,7 +580,10 @@ export function scanMuteEvents(deps: ScanDeps, sinceMs: number): MuteDetection[]
   }
   // codex: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
   for (const file of changedJsonl(deps.codexSessionsDir, floor, CODEX_WALK_DEPTH)) {
-    push(readCodexWatch(file, TAIL_BYTES, (text, owner) => codexRefusal(text, floor, owner)), 'codex', file)
+    const b = scope.get(file)
+    if (b === null) continue
+    const path = b?.path ?? file
+    push(readCodexWatch(path, TAIL_BYTES, (text, owner) => codexRefusal(text, floor, owner), TAIL_BYTES, b), 'codex', path, b?.peer)
   }
   // opencode: the core-owned journal per endpoint (personality is known — no cwd mapping needed).
   for (const j of deps.opencodeJournals?.() ?? []) {
@@ -715,6 +720,9 @@ export function startMuteWatch(cfg: LifecycleConfig, board: NoticeBoard, opts: S
       for (const r of rows) if (r.cwd) byCwd.set(r.cwd.replace(/\/+$/, '').toLowerCase(), r.personality)
       const deps: MuteWatchDeps = {
         ...paths,
+        env,
+        dialogPeers: rows,
+        supervisorRunDir: cfg.supervisorRunDir,
         board,
         now,
         onError: opts.onError,

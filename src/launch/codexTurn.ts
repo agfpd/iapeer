@@ -1,7 +1,9 @@
 // Codex may copy a parent's entire history (including session_meta, IDs and
 // turns) into a child. Only the original header describes the open file.
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import { isDeliveryUuid } from '../core/deliveryOrigin.ts'
 import type { CodexInputRef } from './acceptanceStore.ts'
+import { isWebClient } from '../dialog/inputId.ts'
 
 export const fileKey = (s: { dev: number; ino: number }) => `${s.dev}:${s.ino}`
 export const normalizeSubmission = (s: string) => s.replace(/\r/g, '').trim()
@@ -10,10 +12,17 @@ export function codexChildMeta(row: any): boolean {
   return row?.type === 'session_meta' &&
     (p?.source?.subagent != null || p?.parent_thread_id != null || p?.forked_from_id != null)
 }
-export function codexParentMeta(row: any): boolean {
+/** The optional root is *external* evidence: supplied only after resolving a
+ * supervisor binding, never inferred from this header or a history record.
+ * A remote TUI resuming a legacy CLI rollout keeps its original CLI header. */
+export function codexParentMeta(row: any, dialogRoot?: string): boolean {
   const p = row?.payload
+  if (dialogRoot !== undefined && (!dialogRoot || p?.id !== dialogRoot || (p.session_id != null && p.session_id !== dialogRoot))) return false
+  const remote = dialogRoot !== undefined && p?.source === 'vscode' && p.session_id === dialogRoot &&
+    p.originator === 'codex-tui' && p.thread_source === 'user'
   return row?.type === 'session_meta' && !!p && typeof p.cwd === 'string' &&
-    (p.source === undefined || p.source === 'cli') && !codexChildMeta(row) &&
+    (p.source === undefined || p.source === 'cli' || remote) && !codexChildMeta(row) &&
+    (p.agent_path == null || p.agent_path === '/root') && (p.thread_source == null || p.thread_source === 'user') &&
     (!p.session_id || !p.id || p.id === p.session_id)
 }
 
@@ -32,18 +41,36 @@ export function codexUserEventCarries(row: any, message: string): boolean {
       item.content.some((c: any) => typeof c?.text === 'string' && normalizeSubmission(c.text) === normalizeSubmission(message)))
 }
 
+/** Managed roots also accept unwrapped Web text (possibly a literal copy
+ * of a valid envelope or service prompt). Require the paired native TUI
+ * item; a Web client id is a veto, never an authorization on its own. */
+export function tuiUserItem(rows: readonly object[], threadId: string, message: string) {
+  let found: { turnId: string; itemId: string } | undefined
+  for (const row of rows as readonly any[]) {
+    const p = row?.payload
+    if (p?.type !== 'item_completed' || p.item?.type !== 'UserMessage' || !codexUserEventCarries(row, message)) continue
+    if (found || p.thread_id !== threadId || !isDeliveryUuid(p.turn_id) || !isDeliveryUuid(p.item.id) ||
+        !isDeliveryUuid(p.item.client_id) || isWebClient(p.item.client_id)) return
+    found = { turnId: p.turn_id, itemId: p.item.id }
+  }
+  return found
+}
+
 /** A named, contiguous turn containing the native post-paste user record.
  * Byte offsets constrain the USER only: a steered input's task_started
  * and earlier tool calls may predate the paste. Never bind across a gap. */
-export function readCodexTurn(ref: CodexInputRef, baseline: number, message: string, afterMs?: number, budget = 16 * 1024 * 1024) {
+export function readCodexTurn(ref: CodexInputRef, baseline: number, message: string, afterMs?: number, budget = 16 * 1024 * 1024,
+    pin?: { threadId: string; observedTo?: number }) {
   let fd: number | undefined
   try {
     fd = openSync(ref.rollout, 'r')
     const st = fstatSync(fd)
-    if (fileKey(st) !== ref.rolloutKey || !Number.isSafeInteger(baseline) || baseline < 0 || baseline >= st.size) return
-    const from = Math.max(0, st.size - budget)
+    const dialogRoot = pin?.threadId
+    const end = pin ? pin.observedTo ?? 0 : st.size
+    if (fileKey(st) !== ref.rolloutKey || !Number.isSafeInteger(baseline) || baseline < 0 || baseline >= end || end > st.size) return
+    const from = Math.max(0, end - budget)
     if (from > baseline) return // no selection from a truncated submission window
-    const data = Buffer.allocUnsafe(st.size - from)
+    const data = Buffer.allocUnsafe(end - from)
     if (readSync(fd, data, 0, data.length, from) !== data.length || data.at(-1) !== 10) return
     const first = from === 0 ? 0 : data.indexOf(10) + 1
     if (from + first > baseline) return
@@ -66,7 +93,7 @@ export function readCodexTurn(ref: CodexInputRef, baseline: number, message: str
       if (event && ['task_started', 'task_complete', 'turn_aborted'].includes(p.type) &&
           p.thread_id != null && p.thread_id !== ref.rolloutId) return
       if (row.type === 'session_meta') {
-        if (!codexParentMeta(row) || p.id !== ref.rolloutId || pos !== 0) return
+        if (!codexParentMeta(row, dialogRoot) || p.id !== ref.rolloutId || pos !== 0) return
         continue
       }
       if (event && p.type === 'task_started') {
@@ -112,7 +139,8 @@ export function readCodexTurn(ref: CodexInputRef, baseline: number, message: str
         (response && (p.role === 'assistant' || ['reasoning', 'function_call', 'custom_tool_call'].includes(p.type))) ||
         (event && ['agent_message', 'agent_reasoning'].includes(p.type)))) processed = true
     }
-    if (matched && inputOffset !== undefined) return { rows, turnId: matched, inputOffset, processed, terminalAtMs }
+    if (matched && inputOffset !== undefined && (!dialogRoot || tuiUserItem(rows, dialogRoot, message)?.turnId === matched))
+      return { rows, turnId: matched, inputOffset, processed, terminalAtMs }
   } catch { /* unreadable, rotated or malformed evidence cannot settle custody */ }
   finally { if (fd !== undefined) closeSync(fd) }
 }

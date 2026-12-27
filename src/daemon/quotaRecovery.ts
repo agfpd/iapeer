@@ -2,7 +2,7 @@
 // No thread/turn RPC, work custody, continuation nudge, or modification of a park.
 import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { Database } from 'bun:sqlite'
 import { ok } from '../core/errors.ts'
 import { hostRunDir, hostSessionAlive } from '../launch/ptyHost.ts'
@@ -12,7 +12,7 @@ import { activeCodexAccountPark, codexFailureAccountKey, snapshotCodexUsageAuth,
 import { selectFailoverRuntime, type ProviderFailure } from '../lifecycle/failover.ts'
 import { isEphemeralPeer, isLaunchdManaged, type LifecycleConfig } from '../lifecycle/index.ts'
 import { appendLifecycleEvent } from '../lifecycle/eventlog.ts'
-import { findPeer, readPeersIndex } from '../registry/index.ts'
+import { findPeer, readPeersIndex, type PeerRecord } from '../registry/index.ts'
 import type { RouteDeps } from '../transport/index.ts'
 
 type Park = NonNullable<ReturnType<typeof activeCodexAccountPark>>
@@ -88,6 +88,51 @@ function store(cfg: Config, fn: (db: Database) => Row | undefined | boolean) {
 const readRow = (db: Database, key: string) => db.query<Row, [string]>('SELECT * FROM permission WHERE account=?').get(key) ?? undefined
 type Reader = (auth: CodexUsageAuth, dir: string) => Promise<unknown>
 
+function quotaCovers(park: Park, peer: PeerRecord, env: NodeJS.ProcessEnv, failure?: ProviderFailure): boolean {
+  return !failure || (failure.errorType === 'usage_limit_exceeded' && failure.atMs <= park.eventAtMs &&
+    ((failure.atMs === park.eventAtMs && park.sourceIdentity === `codex-${peer.personality}`) ||
+      codexFailureAccountKey(failure, env) === park.key))
+}
+
+function sameCodexRoute(peer: PeerRecord, env: NodeJS.ProcessEnv): boolean {
+  const current = findPeer(readPeersIndex({ env }), peer.personality)
+  return current?.intelligence === peer.intelligence && current.cwd === peer.cwd && current.runtime === peer.runtime &&
+    JSON.stringify(current.runtimes) === JSON.stringify(peer.runtimes) &&
+    !isLaunchdManaged(peer.personality, env) && !isEphemeralPeer(peer.cwd)
+}
+
+function matchingAuth(park: Park, peer: PeerRecord, env: NodeJS.ProcessEnv): CodexUsageAuth | undefined {
+  const auth = snapshotCodexUsageAuth(peer.cwd, env)
+  return auth?.key === park.key && hostingMatchesAuth(`codex-${peer.personality}`, peer.cwd, auth, env) ? auth : undefined
+}
+
+/** Revalidate a previously granted default-route exception at the supervisor.
+ * Never call store() here: no bootstrap, writes, lease acquisition or usage RPC.
+ * next_at throttles the next probe, it is NOT the positive permission's expiry. */
+export function cachedCodexPermission(cfg: Config, env: NodeJS.ProcessEnv, peer: PeerRecord): string | undefined {
+  try {
+    if (peer.runtime !== 'codex' || peer.intelligence !== 'artificial' || !peer.runtimes.includes('codex')) return
+    const park = activeCodexAccountPark(cfg, peer.cwd, Date.now(), env)
+    if (!park) return
+    const gen = generation(park)
+    const db = new Database(join(cfg.stateDir, 'failover', 'quota-recovery', 'v1.sqlite'), { readonly: true })
+    try {
+      const row = readRow(db, park.key)
+      if (!row || row.allowed !== 1 || row.gen !== gen || row.expires !== park.resetsAtMs ||
+          !Number.isSafeInteger(row.attempts) || row.attempts < 1 || !Number.isSafeInteger(row.next_at) || row.next_at <= 0 ||
+          typeof row.lease !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(row.lease)) return
+    } finally { db.close() }
+    if (!sameCodexRoute(peer, env) || !matchingAuth(park, peer, env)) return
+    const now = Date.now()
+    if (selectFailoverRuntime(cfg, peer, undefined, now, [], env).ok) return // no exception over ordinary fallback
+    const selected = selectFailoverRuntime(cfg, peer, undefined, now, [], env, failure => quotaCovers(park, peer, env, failure))
+    if (!selected.ok || selected.value.runtime !== 'codex') return
+    const active = activeCodexAccountPark(cfg, peer.cwd, Date.now(), env)
+    if (active?.key !== park.key || generation(active) !== gen) return
+    return createHash('sha256').update(`${park.key}:${gen}`).digest('hex')
+  } catch { return } // Missing, busy or corrupt state is not a permission.
+}
+
 export function makeInboundRuntimeSelector(cfg: Config, env: NodeJS.ProcessEnv,
   read: Reader = (auth, dir) => readUsage(cfg, auth, dir), now = Date.now): NonNullable<RouteDeps['selectAgentRuntime']> {
   return async (peer, explicit, caller) => {
@@ -107,27 +152,16 @@ export function makeInboundRuntimeSelector(cfg: Config, env: NodeJS.ProcessEnv,
     const park = activeCodexAccountPark(cfg, peer.cwd, now(), env)
     if (!park) return normal
     const gen = generation(park)
-    const covered = (failure: ProviderFailure | undefined) => !failure ||
-      (failure.errorType === 'usage_limit_exceeded' && failure.atMs <= park.eventAtMs &&
-        ((failure.atMs === park.eventAtMs && park.sourceIdentity === `codex-${peer.personality}`) ||
-          codexFailureAccountKey(failure, env) === park.key))
+    const covered = (failure: ProviderFailure | undefined) => quotaCovers(park, peer, env, failure)
     const eligible = () => select(covered)
     const selectsCodex = () => { const r = eligible(); return r.ok && r.value.runtime === 'codex' }
     if (!selectsCodex()) return normal // No check if stopped, claimed, pinned elsewhere or not quota-only.
-    const sameRoute = () => {
-      const current = findPeer(readPeersIndex({ env }), peer.personality)
-      return current?.intelligence === peer.intelligence && current.cwd === peer.cwd && current.runtime === peer.runtime &&
-        JSON.stringify(current.runtimes) === JSON.stringify(peer.runtimes) &&
-        !isLaunchdManaged(peer.personality, env) && !isEphemeralPeer(peer.cwd)
-    }
+    const sameRoute = () => sameCodexRoute(peer, env)
     const stillCurrent = () => {
       const active = activeCodexAccountPark(cfg, peer.cwd, now(), env)
       return active?.key === park.key && generation(active) === gen && sameRoute()
     }
-    const currentAuth = () => {
-      const auth = snapshotCodexUsageAuth(peer.cwd, env)
-      return auth?.key === park.key && hostingMatchesAuth(`codex-${peer.personality}`, peer.cwd, auth, env) ? auth : undefined
-    }
+    const currentAuth = () => matchingAuth(park, peer, env)
     const guard = () => {
       try {
         if (stillCurrent() && selectsCodex() && currentAuth()) return true

@@ -50,6 +50,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { LifecycleConfig } from '../lifecycle/index.ts'
 import type { NoticeBoard } from './notices.ts'
+import { type DialogWatchScope, dialogWatch } from './sessionfiles.ts'
 
 /** Overlap on the since-boundary so a transition landing between two sweeps is never missed.
  *  Re-reads are free: the board folds them by `eventAtMs` (see notices.ts). */
@@ -132,6 +133,7 @@ export function selectStalledGoals(
    *  an abandoned session's leftover and is NOT this peer's objective. Omitted → no gate (the
    *  pure-selection tests that predate the gate). */
   currentThreadByCwd?: Map<string, string>,
+  scope?: ReturnType<typeof dialogWatch>,
 ): GoalDetection[] {
   const out: GoalDetection[] = []
   for (const g of goals) {
@@ -139,9 +141,12 @@ export function selectStalledGoals(
     if (!Number.isFinite(g.updatedAtMs) || g.updatedAtMs <= sinceMs) continue
     const cwd = cwdByThread.get(g.threadId)
     if (!cwd) continue // thread not in the state DB → unattributable; ignore rather than guess
-    const personality = peerByCwd(cwd)
+    const pin = scope?.threads.get(g.threadId)
+    if (pin === null || (pin && pin.cwd !== cwd)) continue
+    const personality = pin?.peer ?? peerByCwd(cwd)
     if (!personality) continue // a human's own codex thread — never notify
-    if (currentThreadByCwd) {
+    if (!pin && scope?.managed.has(personality)) continue
+    if (!pin && currentThreadByCwd) {
       const current = currentThreadByCwd.get(cwd)
       // A stalled goal on a thread the peer has moved on from is not news — it is a fossil. The
       // peer may well be working the same objective on its current thread right now.
@@ -174,7 +179,7 @@ export interface GoalWatchPaths {
 
 export function resolveGoalWatchPaths(env: NodeJS.ProcessEnv): GoalWatchPaths {
   const home = env.HOME?.trim() || ''
-  return { codexHome: env.IAPEER_CODEX_HOME?.trim() || join(home, '.codex') }
+  return { codexHome: env.IAPEER_CODEX_HOME?.trim() || env.CODEX_HOME || join(home, '.codex') }
 }
 
 /**
@@ -327,7 +332,7 @@ export async function readCurrentThreadByCwd(codexHome: string, cwds: string[]):
   return out
 }
 
-export interface GoalScanDeps extends GoalWatchPaths {
+export interface GoalScanDeps extends GoalWatchPaths, DialogWatchScope {
   /** personality ← cwd. Built from the registry by the composition point. */
   peerByCwd: (cwd: string) => string | undefined
 }
@@ -346,7 +351,7 @@ export async function scanStalledGoals(deps: GoalScanDeps, sinceMs: number): Pro
   // Gate on the cwd's CURRENT thread — a fossil goal on an abandoned session is not this peer's
   // objective (see readCurrentThreadByCwd).
   const current = await readCurrentThreadByCwd(deps.codexHome, [...new Set(cwds.values())])
-  return selectStalledGoals(candidates, cwds, deps.peerByCwd, floor, current)
+  return selectStalledGoals(candidates, cwds, deps.peerByCwd, floor, current, dialogWatch(deps))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -404,7 +409,7 @@ export interface StartGoalWatchOptions {
  * Start the goal-watch timer. Returns its stop function — the caller OWNS teardown.
  * Mirrors startMuteWatch: registry re-read every sweep, `listPeers` imported lazily.
  */
-export function startGoalWatch(_cfg: LifecycleConfig, board: NoticeBoard, opts: StartGoalWatchOptions = {}): () => void {
+export function startGoalWatch(cfg: LifecycleConfig, board: NoticeBoard, opts: StartGoalWatchOptions = {}): () => void {
   const env = opts.env ?? process.env
   const paths = opts.paths ?? resolveGoalWatchPaths(env)
   const now = opts.now ?? Date.now
@@ -427,6 +432,9 @@ export function startGoalWatch(_cfg: LifecycleConfig, board: NoticeBoard, opts: 
       for (const r of rows) if (r.cwd) byCwd.set(r.cwd.replace(/\/+$/, '').toLowerCase(), r.personality)
       const deps: GoalWatchDeps = {
         ...paths,
+        env,
+        dialogPeers: rows,
+        supervisorRunDir: cfg.supervisorRunDir,
         board,
         now,
         onError: opts.onError,

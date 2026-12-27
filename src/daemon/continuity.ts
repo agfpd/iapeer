@@ -25,6 +25,7 @@ import { continuityIdentities, continuityOriginalPath, readContinuity, saveConti
 import { appendLifecycleEvent } from '../lifecycle/eventlog.ts'
 import { compactDoneBaseline, deliveryCompleted, deliveryLanded, deliveryProcessed, type RouteDeps } from '../transport/index.ts'
 import { SELF_FRESH_PATH } from './index.ts'
+import { WEB_RETIRE_BLOCKED, webRetirementBlocked } from '../dialog/input.ts'
 
 export interface FreshRequest { identity: string; hosting: string; message?: string }
 type Env = NodeJS.ProcessEnv
@@ -112,8 +113,8 @@ function retireAllowed(cfg: LifecycleConfig, env: Env, r: Pick<Continuity, 'iden
 }
 
 function transcriptCursor(r: Pick<Continuity, 'identity' | 'cwd'>, env: Env): string {
-  const runtime = parseSessionName(r.identity)!.runtime
-  return JSON.stringify(compactDoneBaseline(runtime, r.cwd, { env }).files)
+  const { runtime, personality } = parseSessionName(r.identity)!
+  return JSON.stringify(compactDoneBaseline(runtime, r.cwd, { env, personality }).files)
 }
 
 function retiredHosting(cfg: LifecycleConfig, env: Env, r: Continuity): boolean {
@@ -145,6 +146,11 @@ async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Pro
     }
     const lease = await fenceHost(runDir(cfg, env), r.identity, true, r.message !== undefined)
     try {
+      if (lease.ready.error === WEB_RETIRE_BLOCKED || (lease.ready.ok &&
+          webRetirementBlocked(runDir(cfg, env), r.identity, r.old, r.message !== undefined))) {
+        saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled-web-input')
+        return
+      }
       if (lease.ready.ok && (lease.ready.hosting !== r.old || lease.ready.inputSeq !== r.inputSeq ||
           JSON.stringify(lease.ready.nativeCursor) !== JSON.stringify(r.nativeCursor))) {
         saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled-new-input')
@@ -154,7 +160,13 @@ async function finishClosing(cfg: LifecycleConfig, env: Env, r: Continuity): Pro
         saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled-old-turn-advanced')
         return
       }
-      if (lease.ready.ok && retireAllowed(cfg, env, r)) await lease.retire(r.id)
+      if (lease.ready.ok && retireAllowed(cfg, env, r)) {
+        const retired = await lease.retire(r.id)
+        if (!retired.ok && retired.error === WEB_RETIRE_BLOCKED) {
+          saveContinuity(cfg, { ...r, phase: 'cancelled' }); trace(cfg, env, r, 'cancelled-web-input')
+          return
+        }
+      }
     } finally { lease.close() }
     await waitForExit(cfg, env, r)
     if (current(cfg, env, r.identity)) return
@@ -215,13 +227,18 @@ export async function beginContinuity(
         !retireAllowed(cfg, env, { identity, cwd: peer.cwd })) return err('stale or ineligible session; nothing retired')
     const previous = readContinuity(cfg, identity)
     if (active(previous)) return err('another transition is already in custody')
-    const lease = await fenceHost(runDir(cfg, env), identity, true, input.message !== undefined || !!defer)
+    const lease = await fenceHost(runDir(cfg, env), identity, true,
+      input.message !== undefined || (addr.runtime === 'opencode' && !!defer))
     try {
       if (!lease.ready.ok || lease.ready.hosting !== old || lease.ready.inputSeq === undefined ||
           (addr.runtime === 'opencode' && !lease.ready.nativeCursor) || !retireAllowed(cfg, env, { identity, cwd: peer.cwd })) {
         return err(lease.ready.error ?? 'cannot fence current hosting; nothing retired')
       }
       if (locallyPending(identity)) return err('input or approval is pending; nothing retired')
+      // Native Web inputs have no legacy inflight entry. Its absence must
+      // not authorize retirement of an active turn or an interrupted queue.
+      if (webRetirementBlocked(runDir(cfg, env), identity, old, input.message !== undefined))
+        return err(WEB_RETIRE_BLOCKED)
       if (expected && (expected.inputSeq !== lease.ready.inputSeq || expected.file !== lease.ready.nativeFile ||
           (expected.cursor && (expected.cursor.launchID !== lease.ready.nativeCursor?.launchID ||
             expected.cursor.sessionID !== lease.ready.nativeCursor?.sessionID ||
@@ -328,9 +345,9 @@ export async function beginContinuity(
       // The reply may disappear when the caller's PTY tree ends. The durable
       // record, rather than the shell exit code, is the transition receipt.
       const retired = await lease.retire(r.id)
-      if (!retired.ok && retired.error === 'cannot persist supervisor retirement receipt') {
+      if (!retired.ok && (retired.error === WEB_RETIRE_BLOCKED || retired.error === 'cannot persist supervisor retirement receipt')) {
         saveContinuity(cfg, { ...r, phase: 'cancelled' })
-        trace(cfg, env, r, 'cancelled-retirement-save-failed')
+        trace(cfg, env, r, retired.error === WEB_RETIRE_BLOCKED ? 'cancelled-web-input' : 'cancelled-retirement-save-failed')
         return err(retired.error)
       }
       if (!retired.ok) trace(cfg, env, r, 'retire-unconfirmed')

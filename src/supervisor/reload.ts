@@ -53,9 +53,9 @@ export async function fenceHost(runDir: string, identity: string, selfFresh = fa
     receive = r => { clearTimeout(timer); receive = undefined; resolve(r) }
     socket.write(frame(FRAME_RELOAD, op))
   })
-  // Only OpenCode needs a distinct native barrier for a busy-message turn.
-  // Already-running Claude/Codex supervisors understand the v1 fence verb.
-  const selfFreshOp = hasMessage && identity.startsWith('opencode-') ? 'acquire-self-fresh-message' : 'acquire-self-fresh'
+  // Both verbs are understood by 0.4.191 supervisors. A message can
+  // explicitly replace a running turn; a request to park cannot.
+  const selfFreshOp = hasMessage && /^(?:opencode|codex)-/.test(identity) ? 'acquire-self-fresh-message' : 'acquire-self-fresh'
   const ready = await request(selfFresh ? selfFreshOp : assessment ? 'acquire-assessment' : 'acquire')
   return {
     ready,

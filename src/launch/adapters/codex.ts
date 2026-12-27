@@ -45,6 +45,8 @@ import { join } from 'path'
 import { existsSync, readdirSync, realpathSync, statSync } from 'fs'
 import { preSeedCodexHooksTrust } from '../codexHooksTrust.ts'
 import { codexSessionCwd, lastTimestampedEntryMs, readFirstLine } from './transcriptTail.ts'
+import { boundRollout, selectedDialog } from '../../dialog/selection.ts'
+import { codexParentMeta } from '../codexTurn.ts'
 import { detectNumberedModal } from './modalDetect.ts'
 import type { ApprovalMode, ControlCommand, ControlPlan, LaunchAdapterConfig, LaunchSpec, ObserveContext, PreparedLaunch, RuntimeAdapter } from '../types.ts'
 
@@ -141,15 +143,24 @@ function canonicalPath(p: string): string {
  * recurses. The ready-gate waits for this to strictly advance past baseline
  * (the model produced its first turn); idle accounting reads the same proxy.
  */
-function newestCodexSessionMtime(cwd: string): number | null {
-  return newestCodexSession(cwd)?.mt ?? null
+function codexHome(ctx?: ObserveContext): string {
+  return ctx?.env?.CODEX_HOME || join(ctx?.env?.HOME || homedir(), '.codex')
+}
+
+function selected(cwd: string, ctx?: ObserveContext) {
+  if (!ctx?.env || !ctx.personality) return undefined
+  const b = selectedDialog(ctx.env, 'codex-' + ctx.personality, ctx.supervisorRunDir)
+  if (b === undefined) return undefined // legacy embedded CLI
+  return b && (boundRollout(b, codexHome(ctx), cwd) ?? null)
 }
 
 /** The newest ~/.codex/sessions/**\/*.jsonl whose recorded session cwd realpath-matches `cwd`, as
  *  {path, mt}, or null when none. Shared by newestActivityMtime (file-mtime) and lastTurnMtime (needs
  *  the PATH to read the tail). Codex nests its session logs in a date tree, so the scan recurses. */
-function newestCodexSession(cwd: string): { path: string; mt: number } | null {
-  const root = join(homedir(), '.codex', 'sessions')
+function newestCodexSession(cwd: string, ctx?: ObserveContext): { path: string; mt: number } | null {
+  const pinned = selected(cwd, ctx)
+  if (pinned !== undefined) return pinned
+  const root = join(codexHome(ctx), 'sessions')
   const target = canonicalPath(cwd)
   let best = { path: '', mt: 0 }
   function visit(dir: string): void {
@@ -382,8 +393,8 @@ export const codexAdapter: RuntimeAdapter = {
    * The ready-gate waits for this to strictly advance past baseline; idle
    * accounting reads the same proxy.
    */
-  newestActivityMtime(cwd: string): number | null {
-    return newestCodexSessionMtime(cwd)
+  newestActivityMtime(cwd: string, ctx?: ObserveContext): number | null {
+    return newestCodexSession(cwd, ctx)?.mt ?? null
   },
 
   /**
@@ -392,24 +403,21 @@ export const codexAdapter: RuntimeAdapter = {
    * response_item) carry a top-level `timestamp`, so this reflects real turn activity — immune to a
    * file re-save and to a statusline pane-log tick. null when no cwd-matching session / no timestamp.
    */
-  lastTurnMtime(cwd: string): number | null {
-    const s = newestCodexSession(cwd)
+  lastTurnMtime(cwd: string, ctx?: ObserveContext): number | null {
+    const s = newestCodexSession(cwd, ctx)
     return s ? lastTimestampedEntryMs(s.path) : null
   },
 
-  /**
-   * Resume preflight (fail-loud — never a silent fresh fallback). Codex resumes
-   * via 'resume --last' with NO ref: it matches the newest session for cwd
-   * itself, so buildArgv keys on spec.resume alone and there is nothing to
-   * resolve. We only verify a candidate session exists — a session_meta.payload
-   * .cwd that realpath-matches cwd under ~/.codex/sessions/ (spawner.hasCodex
-   * SessionForCwd, 545-569). {ok:true} when one exists (no ref), else {ok:false,
-   * reason} so the caller surfaces a real failure instead of a context-less
-   * session.
-   */
+  /** The last TUI selection survives sleep. Never resume another rollout
+   * when that exact reference fails validation. Only pre-W29 CLI hosts
+   * without a binding may discover a legacy CLI candidate. */
   resolveResume(cwd: string, ctx?: ObserveContext): { ok: boolean; ref?: string; reason?: string } {
+    const pinned = selected(cwd, ctx)
+    if (pinned !== undefined) return pinned
+      ? { ok: true, ref: pinned.meta.payload.id }
+      : { ok: false, reason: 'selected Codex root unavailable; refusing another session' }
     const target = canonicalPath(cwd)
-    const root = join(ctx?.env?.CODEX_HOME || join(ctx?.env?.HOME || homedir(), '.codex'), 'sessions')
+    const root = join(codexHome(ctx), 'sessions')
     let best: { ref: string; mt: number } | undefined
     function visit(dir: string): boolean {
       let entries
@@ -428,6 +436,7 @@ export const codexAdapter: RuntimeAdapter = {
         if (canonicalPath(codexSessionCwd(path) ?? '') !== target) continue
         try {
           const meta = JSON.parse(readFirstLine(path) ?? '{}')
+          if (!codexParentMeta(meta) || canonicalPath(meta.payload.cwd) !== target) continue
           const ref = meta.payload?.session_id ?? meta.payload?.id
           const mt = statSync(path).mtimeMs
           if (typeof ref === 'string' && ref && (!best || mt > best.mt)) best = { ref, mt }

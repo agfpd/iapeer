@@ -11,7 +11,10 @@ import { captureHostState } from '../supervisor/capture.ts'
 import { randomUUID } from 'node:crypto'
 import { pidStartToken } from '../supervisor/paths.ts'
 import { acceptancePath, writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot, type CodexInputRef } from './acceptanceStore.ts'
-import { codexParentMeta, codexUserRecordCarries, fileKey, normalizeSubmission as normalize, readCodexTurn } from './codexTurn.ts'
+import { codexParentMeta, codexUserRecordCarries, fileKey, normalizeSubmission as normalize, readCodexTurn, tuiUserItem } from './codexTurn.ts'
+import { activeBinding, latestBinding, readIndex } from '../dialog/binding.ts'
+import { boundRollout } from '../dialog/selection.ts'
+import type { DialogBinding } from '../dialog/types.ts'
 export { codexUserRecordCarries } from './codexTurn.ts'
 import { execFile, spawnSync } from 'node:child_process'
 import { codexInputObstacle, lastCodexPrompt } from './codexReadiness.ts'
@@ -20,10 +23,10 @@ export interface CodexInputState { text: string; composerOccupied: boolean }
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim()
 const canonical = (p: string) => { try { return realpathSync(p) } catch { return p } }
 const size = (p: string) => { try { return statSync(p).size } catch { return 0 } }
-function tail(p: string, offset: number, key?: string): string {
+function tail(p: string, offset: number, key?: string, end?: number): string {
   let fd: number | undefined
   try {
-    const n = size(p) - offset
+    const n = (end ?? size(p)) - offset
     // No unbounded reads on the router event loop; missing/rotated/over-budget evidence fails closed.
     if (n <= 0 || n > 2 * 1024 * 1024) return ''
     fd = openSync(p, 'r')
@@ -64,8 +67,24 @@ export async function captureWithRollout<T>(capture: () => Promise<T>, pid: numb
   }
 }
 
+/** A fresh TUI may have selected a root before Codex creates its file.
+ * Even then persist the generation + selection epoch *before* paste. */
+export function dialogReceiptSnapshot(home: string, cwd: string, binding: DialogBinding): ReceiptSnapshot {
+  const { identity, generation, epoch, hostToken, threadId, path, from } = binding
+  if (!threadId || binding.to != null || binding.endedAt != null || canonical(binding.cwd) !== canonical(cwd))
+    throw Error('Codex dialog selection changed')
+  const file = binding.fileKey && boundRollout(binding, home, cwd)
+  if ((binding.fileKey && !file) || !Number.isSafeInteger(from) || from < 0 || (file ? file.size < from : from !== 0))
+    throw Error('Codex dialog rollout changed')
+  return {
+    dialog: { identity, generation, epoch, hostToken }, rolloutId: threadId,
+    rollout: path || undefined, rolloutKey: binding.fileKey,
+    offsets: file ? [[path, file.size]] : [], historyOffset: size(join(home, 'history.jsonl')),
+  }
+}
+
 /** Snapshot offsets BEFORE paste. A later session file is included from zero (fresh rollouts are lazy). */
-export function codexReceiptBaseline(home: string, cwd: string, message: string, saved?: ReceiptSnapshot, rollout = saved?.rollout) {
+export function codexReceiptBaseline(home: string, cwd: string, message: string, saved?: ReceiptSnapshot, rollout = saved?.rollout, runDir?: string) {
   const root = join(home, 'sessions'), target = canonical(cwd)
   const candidates = (): string[] => {
     if (rollout) return [rollout] // only for the pre-paste offsets; select() validates the header
@@ -109,45 +128,68 @@ export function codexReceiptBaseline(home: string, cwd: string, message: string,
   function select(requireHistory: boolean) {
     try {
       const id = submissionId()
-      if (id === undefined || (!id && (requireHistory || !rollout))) return
-      const files = rollout ? [rollout] : candidates().filter(f => f.endsWith(`-${id}.jsonl`))
+      let dialog: DialogBinding | undefined
+      const pin = saved?.dialog
+      if (pin) {
+        if (!runDir || !saved.rolloutId || !pin.identity.startsWith('codex-')) return
+        // The index itself enforces unique epochs. Validate just this file,
+        // never reopen an entire lifetime's rollouts on every 100 ms poll.
+        dialog = readIndex(runDir, pin.identity).intervals.find(b => b.identity === pin.identity &&
+          b.generation === pin.generation && b.epoch === pin.epoch && b.hostToken === pin.hostToken &&
+          b.threadId === saved.rolloutId)
+        if (!dialog || !boundRollout(dialog, home, cwd) ||
+            (rollout && dialog.path !== rollout) || (saved.rolloutKey && !offsets.has(dialog.path))) return
+      }
+      const selected = dialog?.path ?? rollout
+      if (id === undefined || (!id && (requireHistory || !selected))) return
+      const files = selected ? [selected] : candidates().filter(f => f.endsWith(`-${id}.jsonl`))
       const [path] = files
       if (!path || files.length !== 1 || !canonical(path).startsWith(canonical(root) + '/')) return
       if (requireHistory && !path.endsWith(`-${id}.jsonl`)) return
       const key = fileKey(statSync(path))
       const meta = JSON.parse(readFirstLine(path) ?? '{}')
       const session = meta?.payload?.id
-      if (!codexParentMeta(meta) || canonical(meta.payload.cwd) !== target ||
+      if (!codexParentMeta(meta, dialog?.threadId) || canonical(meta.payload.cwd) !== target ||
+          (dialog && dialog.fileKey !== key) ||
           (id && id !== session) || (saved?.rolloutKey && saved.rolloutKey !== key) ||
           (saved?.rolloutId && saved.rolloutId !== session)) return
       if (saved && offsets.size !== saved.offsets.length) return
       const offset = offsets.get(path) ?? 0
+      if (dialog && (offset < dialog.from || (!requireHistory && offset >= (dialog.observedTo ?? 0)))) return
       if (!Number.isSafeInteger(offset) || offset < 0 || offset > statSync(path).size) return
       // Legacy path-only snapshots remain readable at the acceptance gate,
       // but cannot prove a turn without an independent session binding.
-      const ref = typeof session === 'string' && session && (id || (saved?.rolloutKey && saved.rolloutId))
+      const ref = typeof session === 'string' && session && (id || dialog || (saved?.rolloutKey && saved.rolloutId))
         ? { rollout: path, rolloutKey: key, rolloutId: session } : undefined
-      return { path, key, offset, ref }
+      return { path, key, offset, ref, dialog }
     } catch { return }
   }
   let observed: CodexInputRef | undefined
   return {
-    snapshot: { rollout, rolloutKey: saved?.rolloutKey, rolloutId: saved?.rolloutId, offsets: [...offsets.entries()], historyOffset },
+    snapshot: { rollout, rolloutKey: saved?.rolloutKey, rolloutId: saved?.rolloutId, dialog: saved?.dialog, offsets: [...offsets.entries()], historyOffset },
     session: () => select(false),
     binding: () => observed,
     landed: () => {
       const selected = select(false)
       if (!selected) return false
-      const { path, offset, key, ref } = selected
-      const text = tail(path, offset, key)
+      const { path, offset, key, ref, dialog } = selected
+      const text = tail(path, offset, key, dialog?.observedTo)
+      const lines = text.split('\n').slice(0, -1)
+      let item
+      if (dialog) {
+        try {
+          item = tuiUserItem(lines.flatMap(line => line.includes('UserMessage') ? [JSON.parse(line)] : []), dialog.threadId, message)
+          if (!item) return false
+        } catch { return false }
+      }
       let pos = offset
-      for (const line of text.split('\n').slice(0, -1)) {
+      for (const line of lines) {
         try {
           if (line && codexUserRecordCarries(JSON.parse(line), message)) {
             // Don't stall the paste gate reading a long-running turn. The
             // full bounded probe can recover an earlier start on the sweep.
-            const turn = ref && readCodexTurn(ref, offset, message, undefined, 256 * 1024)
-            observed = ref && { ...ref, inputOffset: pos, turnId: turn?.turnId }
+            const turnId = item?.turnId ?? (ref && readCodexTurn(ref, offset, message, undefined, 256 * 1024)?.turnId)
+            observed = ref && { ...ref, inputOffset: pos, turnId }
             return true
           }
         } catch { return false }
@@ -274,7 +316,19 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
   try {
     const token = readFileSync(pidPath(runDir, identity), 'utf8')
     const spec = JSON.parse(readFileSync(servePath(runDir, identity), 'utf8'))
-    const sameHost = () => { try { return readFileSync(pidPath(runDir, identity), 'utf8') === token } catch { return false } }
+    const managed = spec.env?.IAPEER_CODEX_DIALOG === '1'
+    const dialog = managed ? activeBinding(runDir, identity) : undefined
+    if (managed && (!dialog || dialog.hostToken !== 'host:' + token.trim()))
+      return { ok: false, inputStarted: false, error: 'Codex dialog selection unavailable' }
+    const sameHost = () => {
+      try {
+        if (readFileSync(pidPath(runDir, identity), 'utf8') !== token) return false
+        if (!dialog) return true
+        const latest = latestBinding(runDir, identity)
+        return latest?.generation === dialog.generation && latest.epoch === dialog.epoch &&
+          latest.threadId === dialog.threadId && latest.to == null && latest.endedAt == null
+      } catch { return false }
+    }
     const attached = () => existsSync(join(runDir, `${identity}.attached`))
     // An already attached viewer with an empty composer is supported by
     // normal delivery. Never extend that permission across a deferred paste.
@@ -290,14 +344,17 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
     // preventing a recurring compact time-only envelope from confirming another day's input.
     message += `\n[iapeer deliveryId=${id}]`
     const parent = Number(token.trim().split(/\s/)[0])
-    const children = spawnSync('pgrep', ['-P', String(parent)], { encoding: 'utf8' }).stdout?.trim().split(/\s+/).map(Number).filter(n => n > 0) ?? []
-    let receipt = codexReceiptBaseline(home, spec.cwd, message)
+    const children = dialog ? [dialog.ownerPid, dialog.tuiPid] :
+      spawnSync('pgrep', ['-P', String(parent)], { encoding: 'utf8' }).stdout?.trim().split(/\s+/).map(Number).filter(n => n > 0) ?? []
+    const baseline = (b: DialogBinding) => codexReceiptBaseline(home, spec.cwd, message,
+      dialogReceiptSnapshot(home, spec.cwd, b), undefined, runDir)
+    let receipt = dialog ? baseline(dialog) : codexReceiptBaseline(home, spec.cwd, message)
     let inputSeq: number | undefined
     let retries = 0
     let pin: Pick<ReceiptSnapshot, 'rollout' | 'rolloutKey' | 'rolloutId'> | undefined
     record = { id, identity, token, home, cwd: spec.cwd, message, deliveryOrigin, snapshot: receipt.snapshot,
       nativeProcesses: children.map(pid => ({ pid, token: pidStartToken(pid) })),
-      embeddedNative: Array.isArray(spec.argv) && spec.argv.includes('--no-daemon'),
+      embeddedNative: !dialog && Array.isArray(spec.argv) && spec.argv.includes('--no-daemon'),
       createdAt: Date.now(), updatedAt: Date.now(), writerPid: process.pid, writerToken: pidStartToken(process.pid), status: 'prepared' }
     // If durable custody cannot be written, abort BEFORE any paste. Thereafter an exception is
     // unknown, never a retryable refusal. Recovery reconciles even a crash during send.
@@ -307,7 +364,13 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
       submitted: () => receipt.submitted(),
       inputWait: stats => { record!.inputWait = stats },
       beforeSend: () => {
-        if (pin) {
+        if (dialog) {
+          const current = activeBinding(runDir, identity)
+          if (!current || current.generation !== dialog.generation || current.epoch !== dialog.epoch || !sameHost())
+            throw Error('Codex dialog selection changed before paste')
+          receipt = baseline(current)
+          record!.snapshot = receipt.snapshot
+        } else if (pin) {
           Object.assign(record!.snapshot, pin)
           receipt = codexReceiptBaseline(home, spec.cwd, message, record!.snapshot)
         }
@@ -316,7 +379,7 @@ export async function deliverCodexToHost(runDir: string, identity: string, messa
       state: async () => {
         const capture = () => captureHostState(runDir, identity)
         if (record!.status !== 'prepared') return capture()
-        const observed = await captureWithRollout(capture, children.length === 1 ? children[0] : undefined, home, spec.cwd)
+        const observed = await captureWithRollout(capture, !dialog && children.length === 1 ? children[0] : undefined, home, spec.cwd)
         pin = observed.pin
         inputSeq = observed.state?.inputSeq
         return observed.state

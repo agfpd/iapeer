@@ -66,6 +66,8 @@ import {
 import { getAdapter } from '../launch/index.ts'
 import { hostRunDir, hostSessionAlive, hostSessionToken } from '../launch/ptyHost.ts' // pty-only: attach via the supervisor client
 import { unfinishedInflight, type InflightEntry } from '../lifecycle/inflight.ts'
+import { busyDialog } from '../dialog/input.ts'
+import { pinRoute, sameWebRoute } from '../dialog/route.ts'
 import { deliveryCompleted } from '../transport/index.ts'
 import { runSupervisorClient } from '../supervisor/client.ts' // @xterm-free attach client (both reattach port-deps baked in)
 import {
@@ -245,14 +247,17 @@ export function selfTarget(identity: string, env: NodeJS.ProcessEnv): string | u
     : undefined
 }
 
-export function busyTurn(identity: string, env: NodeJS.ProcessEnv): InflightEntry[] {
+type BusyWork = Pick<InflightEntry, 'ts' | 'caller' | 'topic'>
+export function busyTurn(identity: string, env: NodeJS.ProcessEnv): BusyWork[] {
   const cfg = loadLifecycleConfig(env)
   const token = hostSessionAlive(identity, env) ? hostSessionToken(identity, env) : null
-  return unfinishedInflight(cfg.stateDir, identity, { sessionToken: token, completed: e => deliveryCompleted(e, env) })
+  const inflight = unfinishedInflight(cfg.stateDir, identity, { sessionToken: token, completed: e => deliveryCompleted(e, env) })
+  return token && identity.startsWith('codex-') && cfg.supervisorRunDir
+    ? [...inflight, ...busyDialog(cfg.supervisorRunDir, identity, token)] : inflight
 }
 
 /** The caller-facing refusal: who is being worked on, since when, and the two ways forward. */
-export function busyReason(entries: InflightEntry[], verb: 'stop' | 'new', now = Date.now()): string {
+export function busyReason(entries: BusyWork[], verb: 'stop' | 'new', now = Date.now()): string {
   const first = entries.reduce((a, b) => (b.ts < a.ts ? b : a))
   const ago = Math.max(0, Math.round((now - first.ts) / 1000))
   const from = [...new Set(entries.map(e => e.caller.personality))].join(', ')
@@ -1017,7 +1022,7 @@ export async function compactPeer(
         reason: `${personality} is online in multiple runtimes (${liveRuntimes.join(', ')}) — specify runtime`,
       }
     }
-    const baseline = compactDoneBaseline(rt, peer.cwd, { env })
+    const baseline = compactDoneBaseline(rt, peer.cwd, { env, personality, supervisorRunDir: cfg.supervisorRunDir })
     const r = await control(personality, rt, { name: 'compact' })
     if (!r.ok) return { personality, runtime: rt, action: 'failed', reason: r.error.message }
     const waited = waitDone(r.value.controlled.runtime as Runtime, baseline, false)
@@ -1058,7 +1063,7 @@ export async function compactPeer(
     return { personality, runtime: rt, action: 'failed', reason }
   }
   clearIdleReaped(cfg, identity)
-  const baseline = compactDoneBaseline(rt, peer.cwd, { env })
+  const baseline = compactDoneBaseline(rt, peer.cwd, { env, personality, supervisorRunDir: cfg.supervisorRunDir })
   const r = await control(personality, rt, { name: 'compact' })
   if (!r.ok) return { personality, runtime: rt, action: 'failed', woke: true, reason: r.error.message }
   const waited = waitDone(rt, baseline, true)
@@ -1720,6 +1725,12 @@ export async function sendMessage(
   const t0 = Date.now()
   const { makeInboundRuntimeSelector } = await import('../daemon/quotaRecovery.ts')
   const { makeContinuityGate } = await import('../daemon/continuity.ts')
+  const select = makeInboundRuntimeSelector(cfg, env)
+  // The Web bridge explicitly re-enters IAP only for a preselected legacy
+  // endpoint. A changed route may refuse it, never turn it into Codex IAP.
+  const fixedWeb = caller.runtime === 'web' && caller.intelligence === 'natural' &&
+    (opts.runtime === 'claude' || opts.runtime === 'opencode')
+  let legacyValid: (() => boolean) | undefined
   const result = await routeSend(
     caller,
     {
@@ -1734,10 +1745,22 @@ export async function sendMessage(
     // daemon-restart-window send re-opens the stale-marker false-fresh.
     {
       wake: opts.deliveryOrigin?.origin === 'notifier.monitor' ? undefined : makeWakeFn(cfg, env),
-      notifierGuard: opts.notifierGuard,
+      notifierGuard: opts.notifierGuard ?? (fixedWeb ? () => legacyValid?.() ?? false : undefined),
       continuityGate: makeContinuityGate(cfg, env),
       env,
-      selectAgentRuntime: opts.notifierGuard ? () => ({ ok: true, value: { runtime: opts.runtime, eligible: false, guard: opts.notifierGuard } }) : makeInboundRuntimeSelector(cfg, env),
+      selectAgentRuntime: opts.notifierGuard ? () => ({ ok: true, value: { runtime: opts.runtime, eligible: false, guard: opts.notifierGuard } })
+        : fixedWeb ? async (peer, _explicit, sender) => {
+          const pin = pinRoute(peer, sender.cwd, env)
+          const result = await select(peer, undefined, sender)
+          if (!result.ok) return result
+          legacyValid = () => sameWebRoute(env,cfg.supervisorRunDir!,sender.address,
+            peer.personality,opts.runtime!,pin)
+          if (result.value.runtime !== opts.runtime || !legacyValid()) {
+            const { err } = await import('../core/errors.ts')
+            return err('legacy Web route changed; message NOT delivered')
+          }
+          return {ok:true, value:{...result.value,eligible:false,guard:legacyValid}}
+        } : select,
       ephemeral: makeEphemeralRouteDeps(cfg, env, () => {}),
       noteLiveTopic: makeNoteLiveTopic(cfg, env),
       // CLI-path parity: the idle-proxy floor (В7) and the inflight ledger (OC07) — the daemon tick
@@ -2965,6 +2988,16 @@ export async function runCli(argv: string[], env: NodeJS.ProcessEnv = process.en
       case 'submission': {
         const { submissionCommand } = await import('./submission.ts')
         return submissionCommand(env, out, flags, positionals[0], undefined, verb === 'resolve-submission')
+      }
+      case 'dialog': {
+        // An events page can be much larger than the OS pipe. The CLI
+        // entrypoint exits explicitly; wait for the complete JSON write.
+        let response = ''
+        const code = await (await import('./dialog.ts')).dialogCommand(env, s => { response += s }, rest)
+        await new Promise<void>((resolve,reject) => {
+          process.stdout.write(response, error => error ? reject(error) : resolve())
+        })
+        return code
       }
       case 'submit':
       case 'send': {

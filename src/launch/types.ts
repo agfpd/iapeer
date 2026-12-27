@@ -442,6 +442,7 @@ export interface RuntimeAdapter {
 export interface ObserveContext {
   personality: string
   env?: NodeJS.ProcessEnv
+  supervisorRunDir?: string
 }
 
 export interface PreparedLaunch {

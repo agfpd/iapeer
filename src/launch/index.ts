@@ -194,6 +194,14 @@ export const launch: LaunchFn = async (
   // loads here, default-on — and the router branch never reaches it).
   if (adapter.kind === 'tui' || adapter.kind === 'router') {
     const invocation = buildLaunchInvocation(spec, adapter, cfg)
+    // Supervisor capability, not an adapter or peer-controlled launch flag.
+    // Never adopt an existing embedded PTY in place. Fake runtimes in tests
+    // only opt in explicitly, even if cfg.env is sparse.
+    const sandbox = env.IAPEER_TEST_SANDBOX === '1' || process.env.IAPEER_TEST_SANDBOX === '1'
+    if (spec.runtime === 'codex' && (env.IAPEER_CODEX_DIALOG === '1' ||
+        (process.platform === 'darwin' && !sandbox && env.IAPEER_CODEX_DIALOG !== '0')))
+      invocation.env.IAPEER_CODEX_DIALOG = '1'
+    else delete invocation.env.IAPEER_CODEX_DIALOG
     // Structural runtimes (opencode) prepare launch artifacts + extra env BEFORE spawn. The identity
     // ABI stays authoritative: prepared env never overrides PEER_PERSONALITY/RUNTIME/IDENTITY.
     let readyToken: string | undefined
@@ -288,6 +296,10 @@ export const launch: LaunchFn = async (
             return fail(identity, 'cannot save OpenCode first-input checkpoint; nothing submitted')
           }
         }
+        // A cold launch can outlive the selected Web route. The structural
+        // adapter does not pass through the PTY's connected-socket guard.
+        if (!allocated && cfg.notifierGuard && !cfg.notifierGuard())
+          return {...fail(identity, 'route changed before structural delivery'), inputStarted:false}
         const d = await adapter.deliver({ personality: spec.personality, identity }, firstMessage, env, allocated)
         if (allocated) {
           let published = false
@@ -304,7 +316,8 @@ export const launch: LaunchFn = async (
       // surface via the pane-log model, then deliver over the socket + ready-gate on a model turn —
       // the SAME shape as the tmux boot/deliver/ready-gate below, with host equivalents.
       const hostReady = await waitHostReady(
-        { identity, logDir: cfg.logDir, adapter, bootDeadlineSecs: cfg.bootDeadlineSecs, modalStableSecs: cfg.bootModalSecs, paneLogStartByte, approvalMode: spec.approvalMode, env },
+        { identity, logDir: cfg.logDir, adapter, bootDeadlineSecs: cfg.bootDeadlineSecs, modalStableSecs: cfg.bootModalSecs, paneLogStartByte, approvalMode: spec.approvalMode, env,
+          dialog: spec.runtime === 'codex' && invocation.env.IAPEER_CODEX_DIALOG === '1' },
         sleep,
       )
       if (!hostReady.ready && hostReady.bootModal) {

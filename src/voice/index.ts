@@ -36,6 +36,8 @@ import { spawnSync } from 'node:child_process'
 import { readFirstLine } from '../launch/adapters/transcriptTail.ts'
 import { readSessionSlices } from '../daemon/sessionfiles.ts'
 import { readPidFile, defaultRunDir } from '../supervisor/paths.ts'
+import { activeBinding } from '../dialog/binding.ts'
+import { selectedDialog } from '../dialog/selection.ts'
 
 export type VoiceState = 'open' | 'opening' | 'closing' | 'closed'
 export type VoiceCloseReason = 'idle' | 'user' | 'error' | 'requested'
@@ -321,15 +323,20 @@ export function observeVoice(d: VoiceDeps, identity: string): VoiceObservation {
   const rows = (d.procTable ?? defaultProcTable)()
   if (!sup || !rows.some(r => r.pid === sup.pid)) return { live: false, hosts: [], rollout: null }
   const tree = descendants(rows, sup.pid)
-  const codex = tree.find(r => r.ppid === sup.pid && isCodex(r)) ?? tree.find(isCodex)
   const hosts = tree.filter(isVoiceHost).map(r => r.pid)
+  const managed = selectedDialog(d.env, identity, runDir) !== undefined
+  const b = managed ? activeBinding(runDir, identity) : undefined
+  if (managed && (!b || !tree.some(r => r.pid === b.tuiPid))) return { live: false, hosts, rollout: null }
+  const codex = b ? tree.find(r => r.pid === b.ownerPid) :
+    tree.find(r => r.ppid === sup.pid && isCodex(r)) ?? tree.find(isCodex)
   if (!codex) return { live: false, hosts, rollout: null }
-  const path = (d.openRollout ?? defaultOpenRollout(d.env))(codex.pid)
+  const path = b ? (b.fileKey ? b.path : null) : (d.openRollout ?? defaultOpenRollout(d.env))(codex.pid)
   let rollout: RolloutVoice | null = null
   if (path) {
-    const tail = d.readTail ? d.readTail(path) : (readSessionSlices(path, ROLLOUT_TAIL_BYTES)?.tail ?? '')
+    const tail = d.readTail ? d.readTail(path) : (readSessionSlices(path, ROLLOUT_TAIL_BYTES, b?.fileKey)?.tail ?? '')
     rollout = parseRolloutVoice(tail)
-    if (!rollout.threadId) {
+    if (b) rollout.threadId = b.threadId
+    else if (!rollout.threadId) {
       try {
         const meta = JSON.parse(readFirstLine(path) ?? '{}')
         if (typeof meta?.payload?.id === 'string') rollout.threadId = meta.payload.id

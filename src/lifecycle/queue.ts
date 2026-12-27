@@ -25,10 +25,13 @@ import { deliveryOriginFields, type DeliveryOrigin } from '../core/deliveryOrigi
 import { linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { parseSessionName } from '../core/socket.ts'
+import { isWebClient } from '../dialog/inputId.ts'
 import type { LifecycleConfig } from './index.ts'
 
 /** One queued task for an ephemeral worker. */
 export interface EphemeralQueueItem {
+  /** Pointer only; the Web journal owns payload and the one-shot RPC claim. */
+  dialogClientId?: string
   deliveryOrigin?: DeliveryOrigin
   /** Core-only failover dispatch keeps the original router acceptance order. */
   fifoAtMs?: number
@@ -112,8 +115,8 @@ export function enqueueEphemeralTask(
   const dir = ephemeralQueueDir(cfg, identity)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const tmp = join(dir, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
-  writeFileSync(tmp, JSON.stringify({ task: item.task, deliveryOrigin: item.deliveryOrigin, ...(item.fifoAtMs !== undefined ? { fifoAtMs: item.fifoAtMs } : {}), ...(item.fifoOrderNs ? { fifoOrderNs: item.fifoOrderNs } : {}), ...(item.failoverEligible ? { failoverEligible: true, failoverTaskId: item.failoverTaskId, failoverVisited: item.failoverVisited } : {}), ...(item.topic ? { topic: item.topic } : {}), ...(item.explicitRuntime ? { explicitRuntime: true } : {}), ...(item.coreNotice ? { coreNotice: true } : {}), ...(item.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) }), {
-    mode: 0o600,
+  writeFileSync(tmp, JSON.stringify({ task: item.task, dialogClientId: item.dialogClientId, deliveryOrigin: item.deliveryOrigin, ...(item.fifoAtMs !== undefined ? { fifoAtMs: item.fifoAtMs } : {}), ...(item.fifoOrderNs ? { fifoOrderNs: item.fifoOrderNs } : {}), ...(item.failoverEligible ? { failoverEligible: true, failoverTaskId: item.failoverTaskId, failoverVisited: item.failoverVisited } : {}), ...(item.topic ? { topic: item.topic } : {}), ...(item.explicitRuntime ? { explicitRuntime: true } : {}), ...(item.coreNotice ? { coreNotice: true } : {}), ...(item.suppressInitialPrompt ? { suppressInitialPrompt: true } : {}) }), {
+    mode: 0o600, flush: !!item.dialogClientId,
   })
   try {
     // Next seq = max(existing items, ever-issued high-water) + 1 — MONOTONIC: never
@@ -157,6 +160,15 @@ export function peekEphemeralTask(cfg: LifecycleConfig, identity: string, readOn
     const path = join(dir, seq)
     try {
       const raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+      if ('dialogClientId' in raw) {
+        // Never downgrade a damaged Web pointer to a rendered boot prompt,
+        // or let a replayed record choose a failover runtime.
+        if (isWebClient(raw.dialogClientId) && raw.task === '' && identity.startsWith('codex-')) {
+          candidates.push({ seq, task: '', dialogClientId: raw.dialogClientId, explicitRuntime: true, suppressInitialPrompt: true })
+          continue
+        }
+        throw Error('invalid Web queue item')
+      }
       if (typeof raw.task === 'string' && raw.task.length > 0) {
         const origin = raw.deliveryOrigin as DeliveryOrigin | undefined
         candidates.push({ seq, task: raw.task, ...(deliveryOriginFields(origin).origin ? { deliveryOrigin: origin } : {}), topic: typeof raw.topic === 'string' ? raw.topic : undefined,

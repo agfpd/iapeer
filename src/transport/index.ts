@@ -19,7 +19,9 @@ import { opencodeInputProof } from '../opencode/inputProof.ts'
 import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'fs'
 import { codexCompletion, type CodexCompletion } from './codexCompletion.ts'
-import { hasCodexReceipt, nativeCodexProof, codexReceiptHosting } from './codexProof.ts'
+import { hasCodexReceipt, nativeCodexProof, codexReceiptHosting, codexAssessmentProof } from './codexProof.ts'
+import { selectedDialog } from '../dialog/selection.ts'
+import type { DialogBinding } from '../dialog/types.ts'
 import { join } from 'path'
 import { homedir } from 'os'
 import { randomUUID } from 'node:crypto'
@@ -51,7 +53,7 @@ import { readJournalTail } from '../opencode/journal.ts'
 // dependency: launch does NOT import transport, so no cycle.
 import { getAdapter } from '../launch/index.ts'
 import { codexSessionCwd, readFirstLine } from '../launch/adapters/transcriptTail.ts'
-import { codexChildMeta } from '../launch/codexTurn.ts'
+import { codexChildMeta, fileKey } from '../launch/codexTurn.ts'
 import type { CodexInputRef } from '../launch/acceptanceStore.ts'
 import type { ControlCommand } from '../launch/types.ts'
 // Spawn-flip Ф0b-2: warm-deliver is HOST-AWARE. hostSessionAlive (runtime-state host detect, an
@@ -442,6 +444,7 @@ async function deliverViaHost(
   // THIS message is persisted natively (docs/20), so its ack IS the message-specific landed-confirm.
   if (adapter.deliveryConfirm === 'structural') {
     if (!adapter.deliver) return err(`runtime "${target.runtime}" declares structural delivery without a deliver hook`)
+    if (seam.notifierGuard && !seam.notifierGuard()) return err('route changed before structural delivery')
     const r = await adapter.deliver({ personality: target.personality, identity: target.address }, envelope, env)
     if (!r.ok) {
       return err(`peer "${target.personality}" (${target.runtime}) deliver failed: ${r.error ?? 'unknown error'}; message NOT delivered`)
@@ -581,6 +584,8 @@ export interface CompactDoneBaseline {
   cwd: string
   capturedAtMs: number
   files: { path: string; size: number }[]
+  dialog?: DialogBinding | null
+  supervisorRunDir?: string
 }
 
 export interface CompactDoneWaitResult {
@@ -628,7 +633,7 @@ function claudeTranscriptDirForCwd(cwd: string, env?: NodeJS.ProcessEnv): string
 /** Read ONLY the bytes of `path` past `offset` (the appended tail), without loading the whole file.
  *  O(added bytes) instead of O(entire history) — the transcript files this scans grow to hundreds of MB.
  *  Returns '' on any fs error / empty tail. */
-function readFileTailFrom(path: string, offset: number): string {
+function readFileTailFrom(path: string, offset: number, pin?: DialogBinding): string {
   let fd: number
   try {
     fd = openSync(path, 'r')
@@ -636,7 +641,9 @@ function readFileTailFrom(path: string, offset: number): string {
     return ''
   }
   try {
-    const size = fstatSync(fd).size
+    const st = fstatSync(fd)
+    if (pin && (pin.fileKey !== fileKey(st) || pin.path !== path || !pin.observedTo || pin.observedTo > st.size)) return ''
+    const size = pin?.observedTo ?? st.size
     const start = Math.min(Math.max(0, offset), size)
     const len = size - start
     if (len <= 0) return ''
@@ -701,7 +708,15 @@ function compactDoneFileSize(path: string): number {
   }
 }
 
-export function compactDoneBaseline(runtime: string, cwd: string, opts: { env?: NodeJS.ProcessEnv } = {}): CompactDoneBaseline {
+export function compactDoneBaseline(runtime: string, cwd: string, opts: { env?: NodeJS.ProcessEnv; personality?: string; supervisorRunDir?: string } = {}): CompactDoneBaseline {
+  if (runtime === 'codex' && opts.personality) {
+    const dialog = selectedDialog(opts.env ?? process.env, 'codex-' + opts.personality, opts.supervisorRunDir)
+    if (dialog !== undefined) {
+      const b = dialog?.fileKey && canonicalPath(dialog.cwd) === canonicalPath(cwd) ? dialog : null
+      return { runtime, cwd, capturedAtMs: monotonicMs(), dialog: b, supervisorRunDir: opts.supervisorRunDir,
+        files: b ? [{ path: b.path, size: compactDoneFileSize(b.path) }] : [] }
+    }
+  }
   return {
     runtime,
     cwd,
@@ -740,15 +755,24 @@ export function compactTranscriptHasDone(
   opts: { env?: NodeJS.ProcessEnv } = {},
 ): boolean {
   const offsets = new Map(baseline.files.map(f => [f.path, f.size]))
+  let pin: DialogBinding | undefined
+  if (baseline.dialog !== undefined) {
+    const prev = baseline.dialog
+    if (!prev) return false
+    const current = selectedDialog(opts.env ?? process.env, prev.identity, baseline.supervisorRunDir)
+    if (!current || current.generation !== prev.generation || current.epoch !== prev.epoch ||
+        current.fileKey !== prev.fileKey || current.threadId !== prev.threadId || current.path !== prev.path) return false
+    pin = current
+  }
   // Include a transcript/session file that appears after the baseline (rare, but a
   // resume/rotate race should not make the done gate blind). Existing files are
   // read only from their baseline byte offset, so old compact markers cannot pass.
-  for (const path of compactCandidateFiles(baseline.runtime, baseline.cwd, opts.env)) {
+  if (!pin) for (const path of compactCandidateFiles(baseline.runtime, baseline.cwd, opts.env)) {
     if (!offsets.has(path)) offsets.set(path, 0)
   }
 
   for (const [path, offset] of offsets) {
-    const tail = readFileTailFrom(path, offset) // tail-only read (see transcriptCarriesEnvelope)
+    const tail = readFileTailFrom(path, offset, pin) // tail-only read (see transcriptCarriesEnvelope)
     if (!tail) continue
     for (const line of tail.split(/\r?\n/)) {
       if (!line.trim()) continue
@@ -875,6 +899,7 @@ export function transcriptCarriesEnvelope(
   envelope: string,
   opts: { env?: NodeJS.ProcessEnv } = {},
 ): boolean {
+  if (baseline.dialog !== undefined) return false // managed Codex requires a native receipt
   const needles = confirmNeedles(envelope)
   if (!needles.length || needles.every(n => !n)) return false
   // Baseline files at their pre-deliver offset; a file NOT in the baseline (born after it) is read from 0.
@@ -905,6 +930,7 @@ export function transcriptCarriesEnvelope(
 /** The shape transport needs to judge one inflight delivery (a subset of lifecycle's InflightEntry —
  *  transport never imports lifecycle). */
 export interface ProcessedProbe {
+  codexAssessment?: { generation: string; epoch: string; offset: number }
   codexInput?: CodexInputRef
   identity?: string
   sessionToken?: string | null
@@ -938,7 +964,10 @@ const PROCESSED_TAIL_BYTES = 16 * 1024 * 1024
 function eligibleLegacyFile(probe: ProcessedProbe, path: string): boolean {
   if (probe.runtime !== 'codex') return true
   if (/\n\[iapeer deliveryId=[^\]]+\]\s*$/.test(probe.rendered)) return false
-  try { return !codexChildMeta(JSON.parse(readFirstLine(path) ?? '{}')) } catch { return false }
+  try {
+    const head = JSON.parse(readFirstLine(path) ?? '{}')
+    return !codexChildMeta(head) && head?.payload?.source !== 'vscode'
+  } catch { return false }
 }
 
 function probeTail(text: string, afterMs?: number): string {
@@ -1017,6 +1046,8 @@ function claudeDeliveryState(tail: string, needles: string[], successOnly = fals
  */
 export function deliveryProcessed(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env): boolean {
   if (hasCodexReceipt(probe)) return nativeCodexProof(probe, env)?.processed === true
+  if (probe.runtime === 'codex' && (probe.codexAssessment || selectedDialog(env, 'codex-' + probe.personality, probe.supervisorRunDir) !== undefined))
+    return codexAssessmentProof(probe, env)?.processed === true
   if (probe.opencodeInput) return explicitOpencodeProof(probe, env)?.started === true
   const needles = confirmNeedles(probe.rendered)
   if (!needles.length || needles.every(n => !n)) return false
@@ -1098,6 +1129,10 @@ function isInterruptMarkerLine(o: { message?: unknown }): boolean {
 export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env, beforeMs?: number, successOnly = false): boolean {
   if (hasCodexReceipt(probe)) {
     const proof = nativeCodexProof(probe, env, beforeMs)
+    return !!proof && (successOnly ? proof.success : proof.terminal)
+  }
+  if (probe.runtime === 'codex' && (probe.codexAssessment || selectedDialog(env, 'codex-' + probe.personality, probe.supervisorRunDir) !== undefined)) {
+    const proof = codexAssessmentProof(probe, env, beforeMs)
     return !!proof && (successOnly ? proof.success : proof.terminal)
   }
   if (probe.opencodeInput) return explicitOpencodeProof(probe, env, beforeMs)?.completed === true
@@ -1191,6 +1226,8 @@ export function deliveryCompleted(probe: ProcessedProbe, env: NodeJS.ProcessEnv 
  */
 export function deliveryLanded(probe: ProcessedProbe, env: NodeJS.ProcessEnv = process.env): boolean {
   if (hasCodexReceipt(probe)) return !!nativeCodexProof(probe, env)
+  if (probe.runtime === 'codex' && (probe.codexAssessment || selectedDialog(env, 'codex-' + probe.personality, probe.supervisorRunDir) !== undefined))
+    return !!codexAssessmentProof(probe, env)
   if (probe.opencodeInput) return explicitOpencodeProof(probe, env)?.landed === true
   if (getAdapter(probe.runtime).deliveryConfirm === 'structural') return true
   const needles = confirmNeedles(probe.rendered)

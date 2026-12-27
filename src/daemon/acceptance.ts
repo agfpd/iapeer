@@ -1,5 +1,6 @@
 // Reconcile an uncertain native submit. This module never sends input to the original receiver.
 import { deliveryOriginFields } from '../core/deliveryOrigin.ts'
+import { retainLegacyReceipt } from '../dialog/migration.ts'
 import { rmSync } from 'node:fs'
 import { listAcceptance, readAcceptance, writeAcceptance, acceptancePath, readResolutionNotice, writeResolutionNotice, type AcceptanceRecord } from '../launch/acceptanceStore.ts'
 import { codexReceiptBaseline } from '../launch/codexDelivery.ts'
@@ -90,6 +91,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
       } catch { retained = null } // unreadable custody: skip GC, not reconciliation
     }
     if (retained === null || retained?.has(r.id)) return
+    if (opts.cfg && retainLegacyReceipt(opts.cfg,r)) return
     rmSync(acceptancePath(opts.runDir, r.id), { force: true })
   }
   for (const r of listAcceptance(opts.runDir)) {
@@ -136,7 +138,7 @@ async function reconcile(opts: AcceptanceOptions): Promise<void> {
     if (!['delivered', 'failed'].includes(r.status)) {
       const receipt = runtime === 'claude' ? {
         landed: () => deliveryLanded({ runtime, personality, cwd: r.cwd, ts: r.createdAt, rendered: r.message }, { ...opts.env, HOME: r.home }),
-      } : codexReceiptBaseline(r.home, r.cwd, r.message, r.snapshot)
+      } : codexReceiptBaseline(r.home, r.cwd, r.message, r.snapshot, undefined, opts.runDir)
       r.managed = true
       if (receipt.landed()) {
         r.status = 'delivered'; r.reason = 'native user-input receipt'

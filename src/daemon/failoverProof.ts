@@ -4,6 +4,8 @@ import { confirmNeedles, textCarriesAll } from '../transport/index.ts'
 import { hasCodexReceipt, nativeCodexProof } from '../transport/codexProof.ts'
 import { codexChildMeta as foreignMeta, codexUserEventCarries, codexUserRecordCarries } from '../launch/codexTurn.ts'
 import { readSessionSlices } from './sessionfiles.ts'
+import { selectedDialog } from '../dialog/selection.ts'
+import { isWebClient } from '../dialog/inputId.ts'
 import { readJournalTail } from '../opencode/journal.ts'
 
 const EVIDENCE_BYTES = 16 * 1024 * 1024
@@ -28,6 +30,9 @@ function boundCodexRefusal(task: FailoverTask, newest: ProviderFailure, env: Nod
   try {
     const proof = nativeCodexProof({ ...task, file: newest.file }, env)
     if (!proof?.terminal || proof.success || proof.rolloutId !== newest.sessionId) return
+    // The last known delivery is still readable after /new. It is NOT
+    // permission to quarantine the newly selected dialogue on that host.
+    if (proof.dialogEpoch && selectedDialog(env, task.identity)?.epoch !== proof.dialogEpoch) return
     const at = proof.terminalAtMs
     if (at === undefined || !(at >= task.ts && at <= newest.atMs)) return
     const slice = fullText === undefined ? readSessionSlices(newest.file, EVIDENCE_BYTES) : { tail: fullText, head: '' }
@@ -42,6 +47,8 @@ function boundCodexRefusal(task: FailoverTask, newest: ProviderFailure, env: Nod
       (typeof r.payload.completed_at === 'number' ? r.payload.completed_at * 1000 : Date.parse(r.timestamp)) === at)
     if (ends.length !== 1 || ends[0].payload.turn_id !== proof.turnId) return
     const end = rows.indexOf(ends[0])
+    if (proof.dialogEpoch && rows.slice(end + 1).some(r => r.type === 'event_msg' &&
+        (r.payload?.type === 'task_started' || r.payload?.item?.type === 'UserMessage'))) return
     const start = rows.slice(0, end).findLastIndex(r => r.type === 'event_msg' &&
       ['task_started', 'turn_aborted', 'task_complete'].includes(r.payload?.type))
     if (start < 0 || rows[start].payload.type !== 'task_started' || rows[start].payload.turn_id !== proof.turnId) return
@@ -52,7 +59,7 @@ function boundCodexRefusal(task: FailoverTask, newest: ProviderFailure, env: Nod
     // Neither a null answer nor an unsuccessful terminal proves a refusal.
     if (rows.some((r, i) => i < start && r.payload?.rate_limits?.rate_limit_reached_type != null &&
       Date.parse(r.timestamp) === at)) return // a detector event from another turn at the same instant
-    const raw = parseCodexRollout(lines.slice(0, end + 1).join('\n'), at - 1, slice.head)
+    const raw = parseCodexRollout(lines.slice(0, end + 1).join('\n'), at - 1, slice.head, proof.dialogEpoch ? proof.rolloutId : undefined)
     if (!raw || raw.atMs !== at || raw.sessionId !== proof.rolloutId) return
     const failure = at === newest.atMs ? newest : { ...newest, ...raw }
     // If the native response_item came before its event mirror, no work may
@@ -67,6 +74,7 @@ function boundCodexRefusal(task: FailoverTask, newest: ProviderFailure, env: Nod
 export function failureForTask(task: FailoverTask, newest: ProviderFailure, env: NodeJS.ProcessEnv = process.env): ProviderFailure | undefined {
   if (task.ts > newest.atMs || !newest.file) return
   if (hasCodexReceipt(task)) return boundCodexRefusal(task, newest, env)?.failure
+  if (task.runtime === 'codex' && selectedDialog(env, task.identity) !== undefined) return
   if (failureContainsTask(task, newest, env)) return newest
   const slices = opencodeEvidence(newest) ? { tail: readJournalTail(newest.file, EVIDENCE_BYTES).text, head: '' } : readSessionSlices(newest.file, EVIDENCE_BYTES)
   if (!slices?.tail.endsWith('\n')) return
@@ -95,6 +103,7 @@ export function failureContainsTask(task: FailoverTask, failure: ProviderFailure
     const bound = boundCodexRefusal(task, failure, env)
     return !!bound && bound.failure.atMs === failure.atMs
   }
+  if (task.runtime === 'codex' && selectedDialog(env, task.identity) !== undefined) return false
   try {
     const needles = confirmNeedles(task.rendered)
     let text: string
@@ -165,6 +174,8 @@ export function refusedBeforeWorkInText(text: string, task: TaskInput, failure: 
 }
 export function refusalReviewReason(task: FailoverTask, failure: ProviderFailure, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (!failure.file || task.runtime !== failure.runtime || task.personality !== failure.personality || task.ts > failure.atMs) return 'evidence-mismatch'
+  if (task.runtime === 'codex' && !hasCodexReceipt(task) && selectedDialog(env, task.identity) !== undefined)
+    return 'missing-native-binding'
   try {
     if (opencodeEvidence(failure)) {
       // Replay needs the COMPLETE record as before rotation existed: `.1` + live within the bound.
@@ -254,6 +265,8 @@ function noWorkReason(text: string, task: TaskInput, failure: Pick<ProviderFailu
   }
   const start = rows.slice(0, input).findLastIndex(r => r.type === 'event_msg' && r.payload?.type === 'task_started')
   if (start < 0) return 'missing-turn-start'
+  if (rows.slice(start).some(r => r.type === 'event_msg' && r.payload?.item?.type === 'UserMessage' &&
+      isWebClient(r.payload.item.client_id))) return 'competing-native-input'
   // A steered input may arrive between responses in another turn. Only a native
   // raw_response_completed proves that response ended. token_usage_record is NOT
   // a completion receipt: upstream also persists it for response.incomplete.

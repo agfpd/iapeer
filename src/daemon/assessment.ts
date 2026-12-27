@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
+import { selectedDialog } from '../dialog/selection.ts'
+import { fileKey } from '../launch/codexTurn.ts'
 import { join } from 'node:path'
 import { readPeerProfile } from '../identity/index.ts'
 import { randomUUID } from 'node:crypto'
@@ -311,6 +313,16 @@ async function offer(
     submitted: now,
     seq: lease.ready.inputSeq,
     file: lease.ready.nativeFile,
+  }
+  if (s.runtime === 'codex') {
+    const b = selectedDialog(env, s.identity, cfg.supervisorRunDir)
+    if (b !== undefined) {
+      if (!b?.fileKey || b.to != null || b.path !== a.file || b.hostToken !== a.hosting || b.threadId !== s.sessionId) return false
+      const st = statSync(b.path)
+      if (fileKey(st) !== b.fileKey || st.size < b.from) return false
+      a.codexAssessment = { generation: b.generation, epoch: b.epoch, offset: st.size }
+      a.supervisorRunDir = cfg.supervisorRunDir
+    }
   }
   save(dir, key(s.identity), a)
   save(dir, decisionKey(s), { ...plan, at: now, status: 'pending' })

@@ -5,7 +5,16 @@ import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readF
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
-export interface ReceiptSnapshot { rollout?: string; rolloutKey?: string; rolloutId?: string; offsets: [string, number][]; historyOffset: number }
+export interface ReceiptSnapshot {
+  rollout?: string
+  rolloutKey?: string
+  rolloutId?: string
+  /** A managed remote owner is selected before paste, including before the
+   * first native file exists. This is a lookup key, never proof by itself. */
+  dialog?: { identity: string; hostToken: string; generation: string; epoch: string }
+  offsets: [string, number][]
+  historyOffset: number
+}
 /** Native receipt, not a success flag. Queue acceptance can precede turn assignment. */
 export interface CodexInputRef {
   rollout: string

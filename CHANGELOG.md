@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Native Web dialogue for supervised Codex (0.4.192)
+
+- One Codex owner, the real terminal UI and Web start/steer on the selected
+  parent. Native receipts are separate from model input. Telegram, other
+  IAP callers and Claude/OpenCode keep their existing delivery formats.
+- Added a bounded public event cursor, durable mode decisions, retirement
+  barriers and verified migration of sleeping embedded CLI dialogues.
+  Read the [protocol](docs/30-web-dialog.md) and
+  [transition and rollback guide](docs/ru/30-диалог-web.md) before updating.
+
 ### Submission v2 — offline transition required for existing v1 stores
 
 - Bound queue files, protect late retries with owner counters, and retain bridge

@@ -17,6 +17,8 @@ export const FRAME_ERROR = 4
 export const FRAME_VIEWPORT = 5
 // Only negotiated via a viewport response carrying inputSeq.
 export const FRAME_IF_INPUT = 6
+// Web text enters the selected Codex thread via its native RPC, never FRAME_DATA.
+export const FRAME_DIALOG = 7
 export const STALE_PASTE = 'input changed before paste; refused by supervisor'
 export function inputFrame(bytes: Buffer, expected?: number): Buffer {
   if (expected === undefined) return frame(FRAME_DATA, bytes)

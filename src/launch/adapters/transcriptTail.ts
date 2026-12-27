@@ -8,6 +8,7 @@
 // last entry that carries a `timestamp` is the true idle signal — immune to both noise sources.
 
 import { openSync, readSync, closeSync, statSync } from 'fs'
+import { codexParentMeta } from '../codexTurn.ts'
 
 /**
  * Content-timestamp (epoch ms) of the LAST jsonl entry carrying a `timestamp` field, read from the
@@ -89,7 +90,9 @@ export function codexSessionCwd(file: string): string | null {
   let cwd: string | null = null
   try {
     const entry = JSON.parse(firstLine) as { type?: unknown; payload?: { cwd?: unknown } }
-    if (entry.type === 'session_meta' && typeof entry.payload?.cwd === 'string') cwd = entry.payload.cwd
+    // This is the *unbound* discovery path. A remote editor rollout and a
+    // subagent can share the exact cwd; neither is a legacy CLI parent.
+    if (codexParentMeta(entry) && typeof entry.payload?.cwd === 'string') cwd = entry.payload.cwd
   } catch {
     // A rollout is visible before its first (potentially large) JSON line has finished writing.
     // A parse failure is not a definitive negative and must not poison receipt discovery forever.

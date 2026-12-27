@@ -38,7 +38,7 @@ export function submissionCommand(
   if (operator && (env.PEER_IDENTITY || env.PEER_RUNTIME || env.PEER_PERSONALITY || !process.stdin.isTTY))
     throw Error('use a local operator terminal')
   if (!operator && !input && flags.protocol === true && flags['binary-only'] === true)
-    return print({ version: 2, ready: false })
+    return print({ version: 2, ready: false, ...(flags.dialog === true ? { dialog: 1 } : {}) })
   const upgrade = operator && flags['upgrade-v2'] === true
   const store = new SubmissionStore(cfg.stateDir, { upgrade })
   try {

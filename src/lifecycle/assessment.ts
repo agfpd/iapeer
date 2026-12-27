@@ -34,6 +34,8 @@ export interface Active extends Sample {
   submitted?: number
   seq?: number
   file?: string
+  codexAssessment?: { generation: string; epoch: string; offset: number }
+  supervisorRunDir?: string
   opencodeInput?: OpencodeInputRef
 }
 export interface Decision {

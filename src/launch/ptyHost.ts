@@ -11,6 +11,7 @@
 //   - sessionAlive comes from client.ts (no @xterm);
 //   - readiness reuses paneLogViewport, whose @xterm import is dynamic and only loads flag-on.
 import type { DeliveryOrigin } from '../core/deliveryOrigin.ts'
+import { markLegacyDialogHost } from '../dialog/selection.ts'
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { deliverToHost, sendControlToHost, type DeliverResult } from '../supervisor/deliver.ts'
@@ -218,6 +219,8 @@ export async function startPtyHost(b: {
         rows: HOST_ROWS,
       },
     })
+    if (r.state === 'started' && b.runtime === 'codex' && b.env?.IAPEER_CODEX_DIALOG === '0')
+      markLegacyDialogHost(hostRunDir(b.env), b.identity)
     return r.state === 'failed' ? { ok: false, error: r.detail ?? 'supervisor host failed to come up' } : { ok: true }
   } catch (e) {
     return { ok: false, error: `pty-host bringup threw: ${(e as Error).message}` }
@@ -266,13 +269,16 @@ export function genericBootPrompt(view: string): { content: string; option1: str
  * the wait ends with `bootModal` — the caller tears the host down and fails the wake explicitly.
  */
 export async function waitHostReady(
-  b: { identity: string; logDir: string; adapter: RuntimeAdapter; bootDeadlineSecs: number; modalStableSecs?: number; paneLogStartByte?: number; approvalMode?: ApprovalMode; env?: NodeJS.ProcessEnv },
+  b: { identity: string; logDir: string; adapter: RuntimeAdapter; bootDeadlineSecs: number; modalStableSecs?: number; paneLogStartByte?: number; approvalMode?: ApprovalMode; env?: NodeJS.ProcessEnv; dialog?: boolean },
   sleep: (ms: number) => Promise<void>,
   now: () => number = Date.now,
   seam: { alive?: () => boolean; viewport?: () => Promise<string | null> } = {},
 ): Promise<HostReadyOutcome> {
   const log = `${b.logDir}/${b.identity}.log`
-  const iters = Math.max(1, Math.ceil(b.bootDeadlineSecs / 2))
+  // Observe quickly during first paint; keep the old upper bound and modal
+  // cadence after that. A TUI prompt alone is not a selected user thread.
+  const fast = b.dialog ? 10 : 0
+  const iters = Math.max(1, Math.ceil(b.bootDeadlineSecs / 2)) + (fast ? fast - 1 : 0)
   const stableMs = (b.modalStableSecs ?? BOOT_MODAL_STABLE_SECS) * 1000
   let modal: { content: string; option1: string; since: number } | null = null
   // paneLogStartByte = the pane-log size at THIS session's spawn (captured by launch before the
@@ -281,11 +287,14 @@ export async function waitHostReady(
   // satisfies isInputReady before the fresh runtime paints, causing a premature deliver into a booting
   // session (the first message is then lost). See readyGateModel.loadPaneLogModel.
   for (let i = 0; i < iters; i++) {
-    await sleep(2000)
+    await sleep(i < fast ? 200 : 2000)
     if (!(seam.alive ? seam.alive() : hostSessionAlive(b.identity, b.env))) return { ready: false }
     const view = seam.viewport ? await seam.viewport() : await paneLogViewport(log, HOST_COLS, HOST_ROWS, b.paneLogStartByte ?? 0)
     if (!view) continue
-    if (b.adapter.isInputReady(view, b.approvalMode)) return { ready: true }
+    if (b.adapter.isInputReady(view, b.approvalMode)) {
+      if (b.dialog && !(await import('../dialog/binding.ts')).activeBinding(hostRunDir(b.env),b.identity)) continue
+      return { ready: true }
+    }
     const known = b.adapter.bootDialogKeys(view)
     const found = known && known.length ? null : (b.adapter.unknownBlockingModal?.(view) ?? genericBootPrompt(view))
     if (!found) { modal = null; continue }

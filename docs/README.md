@@ -88,6 +88,7 @@ The sections are layered: from "install and use" to "understand the architecture
 - [27 — Local queue handoff](27-submission.md) — Telegram submission and shared daemon composer FIFO
 
 - [29 — Accepted runtime activation](29-accepted-runtime.md) — reversible, integrity-pinned Telegram v2 patch updates
+- [30 — Local Web dialogue](30-web-dialog.md) — Codex owner, input receipts, event cursors, transition and rollback
 
 ## Status
 

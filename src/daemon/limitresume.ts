@@ -1,5 +1,8 @@
 import { readSessionSlices } from './sessionfiles.ts'
 import { readAcceptance } from '../launch/acceptanceStore.ts'
+import { selectedDialog } from '../dialog/selection.ts'
+import { codexReceiptBaseline } from '../launch/codexDelivery.ts'
+import { readCodexTurn } from '../launch/codexTurn.ts'
 import { join } from 'node:path'
 // Limit-resume — the NUDGE half of the limit-park contract (lifecycle/limitpark.ts, docs/19 §9).
 //
@@ -47,9 +50,16 @@ export function diagnosticRefusal(cfg: LifecycleConfig, p: LimitPark): boolean {
     if (typeof text !== 'string' || !(Date.parse(row.timestamp) <= p.eventAtMs)) return false
     const id = /\[iapeer deliveryId=([0-9a-f-]{36})\]$/.exec(text.trim())?.[1]
     if (!id) return false
-    const r=readAcceptance(cfg.supervisorRunDir ?? join(cfg.stateDir,'..','supervisor'),id)
-    return r?.identity===p.identity && r.message.trim()===text.trim() &&
-      (r.deliveryOrigin?.origin==='notifier.monitor' || r.deliveryOrigin?.origin==='notifier.lost_digest')
+    const runDir = cfg.supervisorRunDir ?? join(cfg.stateDir,'..','supervisor')
+    const r = readAcceptance(runDir, id)
+    if (!r || r.identity !== p.identity || r.message.trim() !== text.trim() ||
+        !['notifier.monitor', 'notifier.lost_digest'].includes(r.deliveryOrigin?.origin ?? '')) return false
+    if (!r.snapshot?.dialog) return selectedDialog({}, p.identity, runDir) === undefined
+    if (r.snapshot.dialog.identity !== p.identity || r.status !== 'delivered' || r.resolution) return false
+    const pin = codexReceiptBaseline(r.home, r.cwd, r.message, r.snapshot, undefined, runDir).session()
+    if (!pin?.ref || pin.path !== p.file || pin.ref.rolloutId !== p.sessionId) return false
+    const turn = readCodexTurn(r.codexInput ?? pin.ref, pin.offset, r.message, undefined, undefined, pin.dialog)
+    return !!turn && turn.terminalAtMs === p.eventAtMs
   }
   return false
 }
@@ -89,6 +99,29 @@ export async function processLimitResumes(
     }
   }
   for (const p of listLimitParks(cfg)) {
+    let pinGuard: (() => boolean) | undefined
+    if (p.runtime === 'codex') {
+      const selected = selectedDialog(env, p.identity, cfg.supervisorRunDir)
+      if (selected === null) continue // broken ownership proof; do not wake an arbitrary session
+      if (selected && (selected.threadId !== p.sessionId || selected.path !== p.file)) {
+        clearLimitPark(cfg, p.identity)
+        log({ identity: p.identity, outcome: 'skipped-root-changed' })
+        continue
+      }
+      if (selected && !selected.fileKey) continue // same pathname, but no longer a verified file
+      if (selected) {
+        // A /new, retirement or routing race can occur while the router is
+        // awaiting a lock or confirming the composer. Recheck *on the
+        // connected socket*, not just at sweep time. A retired parent may
+        // continue only by exact resume of the very same inode.
+        pinGuard = () => {
+          const now = selectedDialog(env,p.identity,cfg.supervisorRunDir)
+          return !!now && now.to == null && now.path === selected.path && now.threadId === selected.threadId &&
+            now.fileKey === selected.fileKey && (selected.to != null || now.epoch === selected.epoch) &&
+            (routeDeps.notifierGuard?.() ?? true)
+        }
+      }
+    }
     if (diagnosticRefusal(cfg,p)) {
       clearLimitPark(cfg,p.identity)
       log({identity:p.identity,outcome:'diagnostic-audit-only'})
@@ -154,7 +187,10 @@ export async function processLimitResumes(
       const topic = p.topic || 'limit-resume'
       // This continues the CURRENT job, including an ephemeral worker's interrupted job; it is not
       // a new FIFO task. Re-enqueueing would fresh-wake a nudge alone and lose the assigned work.
-      const r = await send(systemCaller(), { personality: p.personality, runtime: p.runtime, message: limitResumeMessage(p), topic }, { ...routeDeps, env, ephemeral: undefined, wakeContinueWork: true })
+      const r = await send(systemCaller(), { personality: p.personality, runtime: p.runtime, message: limitResumeMessage(p), topic }, {
+        ...routeDeps, env, ephemeral: undefined, wakeContinueWork: true,
+        ...(pinGuard ? {notifierGuard:pinGuard,composerQueue:undefined} : {}),
+      })
       if (r.ok) {
         clearLimitPark(cfg, p.identity)
         log({ identity: p.identity, outcome: 'nudged', woke: String(r.value.woke), resets: new Date(p.resetsAtMs).toISOString() })

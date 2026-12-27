@@ -25,7 +25,37 @@
 
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { StringDecoder } from 'node:string_decoder'
-import { codexParentMeta } from '../launch/codexTurn.ts'
+import { codexParentMeta, fileKey } from '../launch/codexTurn.ts'
+import type { DialogBinding } from '../dialog/types.ts'
+import { selectedDialog } from '../dialog/selection.ts'
+import { realpathSync } from 'node:fs'
+
+export interface DialogWatchScope {
+  env?: NodeJS.ProcessEnv
+  supervisorRunDir?: string
+  dialogPeers?: Array<{ personality: string; cwd: string }>
+}
+
+/** One selection per registered endpoint per sweep. Do not let a same-cwd
+ * CLI or an older root win by timestamp, even while the new file is lazy.
+ * Two registered peers may legitimately have the very same cwd. */
+export function dialogWatch(scope: DialogWatchScope, onSelect?: (peer: string, b: DialogBinding | null) => void) {
+  const managed = new Set<string>()
+  const files = new Map<string, DialogBinding | null>()
+  const threads = new Map<string, DialogBinding | null>()
+  const canonical = (p: string) => { try { return realpathSync(p) } catch { return p } }
+  if (scope.env) for (const { personality, cwd } of scope.dialogPeers ?? []) {
+    const b = selectedDialog(scope.env, 'codex-' + personality, scope.supervisorRunDir)
+    if (b === undefined) continue
+    managed.add(personality)
+    onSelect?.(personality, b)
+    if (!b?.fileKey || b.peer !== personality || canonical(b.cwd) !== canonical(cwd)) continue
+    const file = canonical(b.path)
+    files.set(file, files.has(file) ? null : b)
+    threads.set(b.threadId, threads.has(b.threadId) ? null : b)
+  }
+  return { managed, threads, get: (path: string) => files.size ? files.get(canonical(path)) : undefined }
+}
 
 /** Chunk size for the forward scan. One read covers the common case. */
 const HEAD_CHUNK_BYTES = 64 * 1024
@@ -114,11 +144,11 @@ export interface CodexOwner { cwd: string; sessionId?: string }
 
 /** Only physical line one describes this rollout. A child can inherit the
  * parent's cwd, session_id and even a second, complete parent header. */
-export function codexRolloutOwner(text: string): CodexOwner | null {
+export function codexRolloutOwner(text: string, dialogRoot?: string): CodexOwner | null {
   try {
     const nl = text.indexOf('\n')
     const row = JSON.parse(nl < 0 ? text : text.slice(0, nl))
-    if (!codexParentMeta(row) || !row.payload.cwd || row.payload.thread_source === 'subagent') return null
+    if (!codexParentMeta(row, dialogRoot) || !row.payload.cwd) return null
     const { cwd, session_id, id } = row.payload
     return { cwd, sessionId: typeof session_id === 'string' ? session_id : typeof id === 'string' ? id : undefined }
   } catch { return null }
@@ -129,14 +159,18 @@ export function codexRolloutOwner(text: string): CodexOwner | null {
  * Carry the cut row as bytes so a split marker is parsed exactly once. */
 export function readCodexWatch<T>(
   path: string, blockBytes: number, parse: (text: string, owner: CodexOwner) => T | null, budget = blockBytes,
+  binding?: DialogBinding,
 ): T | null {
   let fd: number | undefined
   try {
     fd = openSync(path, 'r')
-    let end = fstatSync(fd).size
-    const owner = codexRolloutOwner(firstLine(fd, end, MAX_FIRST_LINE_BYTES))
+    const st = fstatSync(fd)
+    if (binding && (binding.path !== path || binding.fileKey !== fileKey(st))) return null
+    let end = binding?.observedTo ?? st.size
+    if (end > st.size) return null
+    const owner = codexRolloutOwner(firstLine(fd, end, MAX_FIRST_LINE_BYTES), binding?.threadId)
     if (!owner) return null
-    const floor = Math.max(0, end - budget)
+    const floor = Math.max(binding?.from ?? 0, end - budget)
     let carry: Buffer[] = []
     while (end > floor) {
       const start = Math.max(floor, end - blockBytes)
@@ -173,11 +207,13 @@ export interface SessionSlices {
  * Returns null for an empty/unreadable file. Never throws — a detector sweep must survive any
  * file on disk.
  */
-export function readSessionSlices(path: string, tailBytes: number): SessionSlices | null {
+export function readSessionSlices(path: string, tailBytes: number, expectedKey?: string): SessionSlices | null {
   let fd: number | null = null
   try {
     fd = openSync(path, 'r')
-    const size = fstatSync(fd).size
+    const st = fstatSync(fd)
+    if (expectedKey && expectedKey !== fileKey(st)) return null
+    const size = st.size
     if (size <= 0) return null
     const off = Math.max(0, size - tailBytes)
     const buf = Buffer.alloc(size - off)

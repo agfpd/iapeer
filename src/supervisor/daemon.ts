@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path'
 import {
   BackpressureWriter,
   FRAME_DATA,
+  FRAME_DIALOG,
   FRAME_RESIZE,
   FRAME_RELOAD,
   FRAME_INPUT_ACK,
@@ -50,6 +51,10 @@ import { approvalModeOf, readPeerProfile, type ApprovalMode } from '../identity/
 import { routeCircuitBreaker } from './approvalRoute.ts'
 import { killPtyDescendants } from './processTree.ts'
 import { recordOpencodeStopped } from '../opencode/journal.ts'
+import { startCodexOwner } from './codexOwner.ts'
+import { takeDialogTicket, WEB_RETIRE_BLOCKED, webRetirementBlocked } from '../dialog/input.ts'
+import { sameWebRoute } from '../dialog/route.ts'
+import type { DialogReply } from '../dialog/types.ts'
 
 /** Resolve a runtime launcher from the host AT CALL TIME — env override (IAPEER_<RT>_BIN, the same
  *  knob the rest of the foundation uses) → PATH lookup — never a baked machine-specific path. Returns
@@ -288,10 +293,11 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   let writeSeq = 0
   let lastInputAt = 0
   let inputSeq = 0
+  let brokerInFlight = false
   // A delivery socket pastes and then submits on that same connection. Checking
   // .attached only at submit misses a user who typed and detached during settle.
-  const pasteRevision = new WeakMap<object, number>()
-  type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean; selfFresh?: boolean; sealing?: boolean; assessment?: boolean }
+  const pasteRevision = new WeakMap<object, { seq: number; epoch?: string }>()
+  type Fence = { owner: object; token: string; until: number; ready?: ReloadReply; committed?: boolean; selfFresh?: boolean; continuation?: boolean; sealing?: boolean; assessment?: boolean }
   let fence: Fence | undefined
   let fenceSeq = 0
   const structuralDir = env.IAPEER_OPENCODE_DIR
@@ -388,7 +394,11 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     }
   }
 
-  const child = Bun.spawn(CMD, {
+  const dialog = runtime === 'codex' && opts.env?.IAPEER_CODEX_DIALOG === '1'
+    ? startCodexOwner({ session, runDir, cwd: opts.cwd ?? runDir, env, argv: CMD,
+        failed: () => shutdown('codex-owner-lost') })
+    : undefined
+  const child = Bun.spawn(dialog?.argv ?? CMD, {
     cwd: opts.cwd ?? runDir,
     env,
     // Bun-native PTY: a real pty pair, child output arrives via terminal.data(t, bytes).
@@ -431,6 +441,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
         }
       },
       exit() {
+        if (down) return
         // resilience-b exit-cause (spawn-flip Ф0b): record WHY the hosted child died into exits.log,
         // mirroring the tmux pane-died hook (ev=session-exit dead_status/dead_signal), so the daemon's
         // supervise-tick death classification + crash-loop accounting have the cause. host=supervisor
@@ -460,6 +471,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
       },
     },
   } as unknown as Parameters<typeof Bun.spawn>[1]) as unknown as PtyChild
+  dialog?.bindTui(child.pid)
   const childToken = pidStartToken(child.pid)
   xterm.onData(resp => child.terminal.write(resp)) // @xterm auto-answers DA1/DSR → back to child
 
@@ -603,13 +615,47 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
 
   const onClientFrame = (s: { write(b: Buffer): number; end(): void }, type: number, payload: Buffer): void => {
     if (fence && !fence.committed && fence.until < Date.now()) releaseFence()
+    if (type === FRAME_DIALOG) {
+      let started = false
+      const reply = (r: DialogReply) => {
+        try { s.write(frame(FRAME_DIALOG, JSON.stringify(r))) } catch { /* lost reply: never resend */ }
+      }
+      // Never splice an RPC into an in-flight automated paste/submit or approval.
+      // A human draft is independent. Local turn/start and Web are sequenced on
+      // the same relay; the native input never touches the PTY composer.
+      if (!dialog || down || fence || brokerInFlight || painted.has(s) ||
+          clients.size !== painted.size + 1 || payload.length > 2 << 20)
+        return reply({ state: 'refused', reason: 'Codex owner unavailable or busy' })
+      try {
+        const d = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(payload))
+        if (!takeDialogTicket(runDir,session,d,(actor,peer,pin) =>
+            sameWebRoute(env,runDir,actor,peer,'codex',pin)))
+          return reply({state:'refused',reason:'no Web admission'})
+        dialog.dispatch(d, () => {
+          started = true
+          lastInputAt = Date.now()
+          inputSeq++
+        }, reply)
+      } catch { reply({ state: started ? 'uncertain' : 'refused', reason: 'Codex dispatch failed' }) }
+      return
+    }
     if (type === FRAME_RELOAD) {
       const reply = (r: ReloadReply) => s.write(frame(FRAME_RELOAD, JSON.stringify(r)))
       const op = payload.toString()
       if (op === 'acquire' || op === 'acquire-assessment' || op === 'acquire-self-fresh' || op === 'acquire-self-fresh-message') {
+        if (dialog && (dialog.blocked || brokerInFlight)) {
+          reply({ ok:false, pending:true, error:'Codex owner switch, approval or input in progress' })
+          return
+        }
         if (fence || clients.size !== 1) { reply({ ok: false, pending: true, diagnostic: fence ? 'fence-held' : 'client-count', error: 'input/attach is active; waiting for an unattached turn boundary' }); return }
+        const continuation = op === 'acquire-self-fresh-message'
+        if (dialog && webRetirementBlocked(runDir, session, env.IAPEER_HOST_TOKEN!, continuation)) {
+          reply({ok:false, pending:true, error:WEB_RETIRE_BLOCKED})
+          return
+        }
         const lease: Fence = { owner: s as object, token: `${process.pid}:${++fenceSeq}`, until: Date.now() + 4000 }
         fence = lease
+        lease.continuation = continuation
         lease.assessment = op === 'acquire-assessment'
         if (op !== 'acquire' && !lease.assessment) {
           if (runtime === 'opencode' && structuralDir && env.IAPEER_OPENCODE_LAUNCH_ID) {
@@ -687,6 +733,10 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
             !/^\[iapeer assessment v1 id=[0-9a-f-]{36}\]\n/.test(text) || /[\x00-\x09\x0b-\x1f]/.test(text)) {
           reply({ ok: false, error: 'assessment fence unavailable' }); return
         }
+        const assessmentSeq = inputSeq + 1
+        if (dialog && !dialog.armAssessment(fence.ready,text,() => inputSeq === assessmentSeq)) {
+          reply({ok:false,error:'assessment selection changed'}); return
+        }
         const lease = fence
         lease.sealing = true
         if (runtime === 'opencode' && structuralDir) {
@@ -712,6 +762,12 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
         const lease = fence
         const retire = () => {
           if (fence !== lease || !fence.ready?.ok || fence.until < Date.now()) { reply({ ok: false, error: 'reload fence expired' }); return }
+          if (dialog && (dialog.blocked || brokerInFlight || inputSeq !== fence.ready.inputSeq ||
+              webRetirementBlocked(runDir, session, env.IAPEER_HOST_TOKEN!, !!lease.continuation))) {
+            reply({ok:false, pending:true, error:WEB_RETIRE_BLOCKED})
+            releaseFence()
+            return
+          }
           if (fence.selfFresh) {
             const transition = /^retire-self-fresh:([0-9a-f-]{36})$/.exec(op)?.[1]
             if (!transition) { reply({ ok: false, error: 'continuity retirement requires a transition ID' }); return }
@@ -794,18 +850,19 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     if (type === FRAME_DATA) {
       if (runtime === 'codex' && !painted.has(s)) {
         const revision = pasteRevision.get(s)
-        if (revision !== undefined && payload.length === 1 && payload[0] === 13 && revision !== inputSeq) {
+        if (revision !== undefined && payload.length === 1 && payload[0] === 13 &&
+            (revision.seq !== inputSeq || revision.epoch !== dialog?.epoch || dialog?.blocked)) {
           s.write(frame(FRAME_ERROR, 'input changed after paste; not submitting'))
           s.end()
           return
         }
         if (payload.subarray(0, 6).toString() === '\x1b[200~') {
-          if (composerOccupancyFromModel(xterm, cols, rows, runtime)) {
+          if (dialog?.blocked || composerOccupancyFromModel(xterm, cols, rows, runtime)) {
             s.write(frame(FRAME_ERROR, STALE_PASTE))
             s.end()
             return
           }
-          pasteRevision.set(s, inputSeq + 1)
+          pasteRevision.set(s, { seq: inputSeq + 1, epoch: dialog?.epoch })
         }
       }
       lastInputAt = Date.now()
@@ -889,6 +946,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   function shutdown(cause = 'shutdown'): void {
     if (down) return
     down = true
+    const closing = dialog?.close()
     // Death-trace: a signalled shutdown kills the child below and process.exit()s
     // immediately — the child exit callback never runs, so THIS is the only chance
     // to record the session's end. `exitLogged` is already set when the child died
@@ -929,7 +987,12 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
         /* */
       }
     }
-    process.exit(0)
+    if (closing) {
+      // Hold the process until its child owner is reaped. The guard also
+      // observes EOF if the host itself disappears before normal teardown.
+      void closing.then(() => process.exit(0))
+      setTimeout(() => process.exit(1), 3000)
+    } else process.exit(0)
   }
   process.on('SIGTERM', () => shutdown('shutdown-sigterm'))
   process.on('SIGINT', () => shutdown('shutdown-sigint'))
@@ -1030,7 +1093,6 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
     const brokerRuntime = brokerEnv.PEER_RUNTIME?.trim() || runtime
     // In-flight guard: the setInterval keeps firing while a broker POST is outstanding (the modal stays up,
     // the pane stays stuck), so gate to EXACTLY ONE broker request per wedged modal.
-    let brokerInFlight = false
     let nagFiredMs = 0
     // docs/17 fork 3 — bounded re-enqueue state for a GENERIC unknown modal. `attempts` counts answered-
     // but-still-static rounds; `parked` latches after MAX to stop asking. Both reset on pane progress

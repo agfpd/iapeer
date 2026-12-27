@@ -1,4 +1,6 @@
 import { projectNotifier } from './notifierProjection.ts'
+import { markLegacyDialogHosts } from '../dialog/selection.ts'
+import { captureLegacySleepers } from '../dialog/migration.ts'
 import { sweepInline } from './notifierInline.ts'
 import { submissions } from './submissions.ts'
 import { assessmentPass } from './assessment.ts'
@@ -517,6 +519,8 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
   let superviseTickRunning = false
   const env = opts.env ?? process.env
   const cfg = loadLifecycleConfig(env)
+  markLegacyDialogHosts(cfg.supervisorRunDir!)
+  captureLegacySleepers(cfg,env)
   const bearerToken = opts.bearerToken ?? (env.IAPEER_BEARER_TOKEN?.trim() || undefined)
   const noteLiveTopic = makeNoteLiveTopic(cfg, env)
   const armEphemeralOnDelivered = makeArmEphemeralOnDelivered(cfg)
@@ -733,6 +737,7 @@ export async function startConfiguredDaemon(opts: ConfiguredDaemonOptions = {}):
         superviseTickRunning = true
         try {
         expireAccountLimits(cfg, env)
+        captureLegacySleepers(cfg,env)
         await processContinuities(cfg, env)
         await processFailovers(cfg, env, { env, continuityGate, wake: makeWakeFn(cfg, env), noteInflight, noteLiveTopic, ephemeral,
           noteDelivered: identity => setLastDelivered(cfg, identity) }, board)

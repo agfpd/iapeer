@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { Database } from 'bun:sqlite'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { upsertPeer, readPeersIndex, findPeer } from '../registry/index.ts'
@@ -9,8 +10,9 @@ import { loadLifecycleConfig, setStopped } from '../lifecycle/index.ts'
 import { providerFailure, quarantineSession, recordProviderFailure, selectFailoverRuntime, sessionQuarantined } from '../lifecycle/failover.ts'
 import type { MuteDetection } from './mutewatch.ts'
 import { startConfiguredDaemon } from './main.ts'
-import { killPtyHost, hostSessionAlive } from '../launch/ptyHost.ts'
-import { makeInboundRuntimeSelector, ordinaryCodexUsageAllowed } from './quotaRecovery.ts'
+import { killPtyHost, hostRunDir, hostSessionAlive } from '../launch/ptyHost.ts'
+import { pidPath, servePath } from '../supervisor/paths.ts'
+import { cachedCodexPermission, makeInboundRuntimeSelector, ordinaryCodexUsageAllowed } from './quotaRecovery.ts'
 
 let root: string, env: NodeJS.ProcessEnv, cfg: ReturnType<typeof loadLifecycleConfig>, clock: number
 let event: MuteDetection, peer: NonNullable<ReturnType<typeof findPeer>>, caller: ReturnType<typeof resolveCallerIdentity>
@@ -71,6 +73,82 @@ test('new natural demand opens for the exact generation without editing custody 
   expect(selectFailoverRuntime(cfg, peer, undefined, clock, [], env).ok).toBe(false)
   expect(readFileSync(join(cfg.eventLogDir, 'lifecycle.log'), 'utf8')).toContain('outcome=ordinary-usage-allowed')
 })
+test('cached permission: read only, positive only, pinned to one grant generation not its probe cooldown', async () => {
+  const dir = join(cfg.stateDir, 'failover', 'quota-recovery')
+  const file = join(dir, 'v1.sqlite')
+  const probe = () => cachedCodexPermission(cfg, env, peer)
+  expect(probe()).toBeUndefined()
+  expect(existsSync(dir)).toBe(false)
+  const send = makeInboundRuntimeSelector(cfg, env, async () => {
+    expect(probe()).toBeUndefined() // lease in progress
+    return yes
+  }, () => clock)
+  expect((await send(peer, undefined, caller)).ok).toBe(true)
+  const snapshot = () => [readdirSync(dir), readFileSync(file), readFileSync(join(cfg.eventLogDir, 'lifecycle.log'))]
+  const before = snapshot()
+  const pin = probe()
+  expect(pin).toMatch(/^[0-9a-f]{64}$/)
+  expect(probe()).toBe(pin)
+  expect(snapshot()).toEqual(before)
+  const db = new Database(file)
+  try { db.exec('UPDATE permission SET next_at=1') } finally { db.close() }
+  expect(probe()).toBe(pin)
+  expect(recordProviderFailure(cfg, { ...event, atMs: ++clock }, env)).toBe(true)
+  expect(probe()).toBeUndefined()
+  expect((await send(peer, undefined, caller)).ok).toBe(true)
+  expect(probe()).toBeDefined()
+  expect(probe()).not.toBe(pin)
+})
+
+test('cached permission: malformed/expired/negative rows and corrupt store never authorize or trigger repair', async () => {
+  const send = makeInboundRuntimeSelector(cfg, env, async () => yes, () => clock)
+  expect((await send(peer, undefined, caller)).ok).toBe(true)
+  const file = join(cfg.stateDir, 'failover', 'quota-recovery', 'v1.sqlite')
+  const valid = readFileSync(file)
+  for (const assignment of ['allowed=2', 'allowed=0', 'gen=42', 'expires=1', 'lease=0', 'attempts=0', 'next_at=-1']) {
+    writeFileSync(file, valid)
+    const db = new Database(file)
+    try { db.exec('UPDATE permission SET ' + assignment) } finally { db.close() }
+    expect(cachedCodexPermission(cfg, env, peer)).toBeUndefined()
+  }
+  writeFileSync(file, 'corrupt')
+  expect(cachedCodexPermission(cfg, env, peer)).toBeUndefined()
+  expect(readFileSync(file, 'utf8')).toBe('corrupt')
+})
+
+test('cached permission: rechecks account, warm hosting, route, stop, claim and non-quota vetoes', async () => {
+  const send = makeInboundRuntimeSelector(cfg, env, async () => yes, () => clock)
+  expect((await send(peer, undefined, caller)).ok).toBe(true)
+  const probe = () => cachedCodexPermission(cfg, env, peer)
+  const pin = probe()
+  expect(pin).toBeDefined()
+  auth('different-account')
+  expect(probe()).toBeUndefined()
+  auth()
+  const run = hostRunDir(env)
+  mkdirSync(run, { recursive: true })
+  writeFileSync(pidPath(run, 'codex-worker'), String(process.pid))
+  const host = (argv: string[]) => writeFileSync(servePath(run, 'codex-worker'), JSON.stringify({ env, cwd: peer.cwd, argv }))
+  host(['codex', '--profile', 'foreign'])
+  expect(probe()).toBeUndefined()
+  host(['codex'])
+  expect(probe()).toBe(pin)
+  const claim = join(cfg.stateDir, 'failover', 'codex-worker.claim.json')
+  writeFileSync(claim, '{}')
+  expect(probe()).toBeUndefined()
+  rmSync(claim)
+  expect(probe()).toBe(pin)
+  expect(cachedCodexPermission(cfg, env, { ...peer, runtime: 'claude' })).toBeUndefined()
+  expect(cachedCodexPermission(cfg, env, { ...peer, runtimes: ['codex', 'claude'] })).toBeUndefined()
+  const stop = join(cfg.stateDir, 'codex-worker.stopped')
+  setStopped(cfg, 'codex-worker')
+  expect(probe()).toBeUndefined()
+  rmSync(stop)
+  expect(probe()).toBe(pin)
+  expect(recordProviderFailure(cfg, { ...event, atMs: ++clock, errorType: 'unauthorized' }, env)).toBe(true)
+  expect(probe()).toBeUndefined()
+})
+
 test('RPC error, false and null hold the gate with shared backoff', async () => {
   let reads = 0
   const send = makeInboundRuntimeSelector(cfg, env, async () => {

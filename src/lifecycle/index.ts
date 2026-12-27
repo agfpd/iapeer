@@ -15,11 +15,16 @@ import { enabled as assessmentEnabled, activeFor, read as readAssessment, save a
 
 import type { OpencodeInputRef } from '../opencode/control.ts'
 import { activeCodexAccountPark } from './accountlimit.ts'
+import { consumeDialog, ephemeralDialogDone, hasPendingDialog, retireDialogRequests } from '../dialog/input.ts'
+import { latestBinding, readIndex } from '../dialog/binding.ts'
+import { dispatchDialog, waitDialog } from '../dialog/dispatch.ts'
 import { readAcceptance } from '../launch/acceptanceStore.ts'
 import { deliveryOriginFields, type DeliveryOrigin } from '../core/deliveryOrigin.ts'
 import { limitHoldActive, readLimitPark, listLimitParks } from './limitpark.ts'
 import { readContinuity, saveContinuity } from './continuityStore.ts'
 import { noteHostingGeneration, noteWorkOrigin } from './workOrigin.ts'
+import { hasLegacySeal, legacyContinuation } from '../dialog/migration.ts'
+import { selectedDialog } from '../dialog/selection.ts'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
@@ -583,6 +588,18 @@ export function resetTopics(cfg: LifecycleConfig, identity: string): void {
  */
 export function purgeIdentityState(cfg: LifecycleConfig, identity: string): string[] {
   const removed: string[] = []
+  // A reused name must not inherit the previous agent's grants or FIFO.
+  // Preserve receipts/tombstones so a late retry cannot run against its successor.
+  if (cfg.supervisorRunDir && /^codex-[a-z][a-z0-9-]{0,31}$/.test(identity)) {
+    const path = join(cfg.supervisorRunDir,'dialog',identity)
+    try {
+      if (existsSync(path)) {
+        renameSync(path,path + '.retired-' + crypto.randomUUID())
+        removed.push('dialog/' + identity)
+      }
+    } catch { /* best effort, like other per-endpoint state */ }
+    try { retireDialogRequests(cfg.supervisorRunDir,identity) } catch { /* retained claims still prevent replay */ }
+  }
   try { removed.push(...purgeFailoverIdentity(cfg, identity)) } catch { /* best-effort, like marker cleanup below */ }
   let entries: string[]
   try {
@@ -1019,6 +1036,11 @@ export function composeFirstMessage(cwd: string, task: string, fresh: boolean, s
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface WakeArgs {
+  /** Web never infers its continuation target by mtime. null means no prior pin. */
+  dialogResume?: string | null
+  /** Revalidate the selected endpoint INSIDE the lock, before consuming a
+   * park or starting a replacement. A supervisor rechecks before RPC. */
+  dialogGuard?: () => boolean
   captureClaudeInput?: (input: string) => void
   assessmentResume?: { ref: string; valid: () => boolean }
   workInput?: boolean
@@ -1054,6 +1076,8 @@ export interface WakeArgs {
 }
 
 export interface WakeResult {
+  /** For the Web preflight only; never forward to a presence UI. */
+  dialogRoot?: string
   /** Positive refusal before native input, never inferred from an error string. */
   inputStarted?: false
   opencodeInput?: OpencodeInputRef
@@ -1165,6 +1189,8 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
   }
 
   const runWake = async (): Promise<WakeResult> => {
+    if (args.dialogGuard && !args.dialogGuard())
+      return { status:'FAILED', woke:false, runtime, reason:'Web route changed while waiting for wake' }
     if (args.assessmentResume && (hostSessionAlive(identity, env) || !hasIdleReaped(cfg, identity) ||
         hasFreshNext(cfg, identity) || hasNewEager(cfg, identity) || hasFailoverFresh(cfg, identity) ||
         isEphemeralPeer(cwd) || !args.assessmentResume.valid()))
@@ -1284,20 +1310,35 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
     // OC14-1 — marker consumption is applied only once the session is actually up (see below): a
     // failed bring-up leaves .idle-reaped / .fresh-next / .new-eager intact for the next attempt.
     const consumeOnUp: Array<() => void> = []
+    const migrate = runtime === 'codex' && !reloadResumeRef && hasIdleReaped(cfg,identity) &&
+      (args.dialogResume === null || hasLegacySeal(cfg,identity)) &&
+      selectedDialog(env,identity,cfg.supervisorRunDir) === undefined
+    let migrationFailed = false
     const mode = resolveWakeMode(
       cfg,
       identity,
       cwd,
       args.restart || reserved || continuing ? false : reloadResumeRef ? true : args.resume,
       c => {
-        const r = reloadResumeRef ? { ok: true, ref: reloadResumeRef } : adapter.resolveResume(c, { personality: args.personality, env })
+        if (migrate) {
+          const prior = legacyContinuation(cfg,env,identity,c)
+          migrationFailed = !prior
+          return prior ? { ok:true, ref:prior.ref } : { ok:false, reason:'unverified legacy Codex parent' }
+        }
+        const r = reloadResumeRef ? { ok: true, ref: reloadResumeRef } : adapter.resolveResume(c, { personality: args.personality, env, supervisorRunDir: cfg.supervisorRunDir })
+        if (args.dialogResume !== undefined && (!args.dialogResume || args.dialogResume !== r.ref))
+          return { ok:false, reason:'no matching Web parent' }
         return r.ok && sessionQuarantined(cfg, identity, r.ref)
           ? { ok: false, reason: 'native session quarantined after provider failover; use a fresh session' } : r
       },
       args.topic,
       f => consumeOnUp.push(f),
-      args.continueWork,
+      args.continueWork || (migrate && args.dialogResume === null),
     )
+    // An unavailable parent is not an instruction to start over. Explicit
+    // new/park/fresh, a first launch and crash recovery retain their policy.
+    if (migrationFailed || (args.dialogResume !== undefined && !mode.resume && mode.cause?.startsWith('idle-reaped-')))
+      mode.failReason = 'Web continuation requires proof of the previous Codex parent'
     let parkSubmission: ReturnType<typeof readContinuity>
     const applyConsumed = (holdPark = false): void => {
       if (reserved && transition && !holdPark) {
@@ -1515,6 +1556,7 @@ export async function wakeOrSpawn(args: WakeArgs, deps: WakeDeps = {}): Promise<
     addTopic(cfg, identity, args.topic?.trim() ?? '')
     trimDeaths(cfg, identity, cfg.crashLoopWindowSecs, Date.now())
     return { status: 'READY', woke: true, runtime, process_address: identity, taskDelivered: true,
+      ...(args.dialogResume !== undefined && mode.resume ? {dialogRoot:mode.resumeRef} : {}),
       opencodeInput: result.opencodeInput, inputUncertain: result.inputUncertain, inputHosting: parkSubmission?.newHosting,
       ...(result.deliveryId ? { acceptance: result.acceptance, deliveryId: result.deliveryId } : {}) }
   }
@@ -1768,7 +1810,12 @@ function superviseOnePeer(s: SessionState, ctx: SuperviseCtx): SuperviseOutcome 
   // NOT armed (still mid-task) → the ordinary idle bound below is its only reaper.
   // Deliberate, policy-driven death: NO .idle-reaped (an ephemeral peer never resumes)
   // and NO recordDeath (the crash-loop ring counts faults, not policy reaps).
-  if (ephemeral && hasEphemeralArmed(cfg, s.identity) && ageSecs > cfg.ephemeralQuietSecs) {
+  // A native Web worker owes no send_to_peer. Arm on its own witnessed
+  // task_complete, and veto unrelated outbound/self-done arms until then.
+  const webDone = ephemeral && s.runtime === 'codex' && cfg.supervisorRunDir
+    ? ephemeralDialogDone(cfg.supervisorRunDir, s.personality) : undefined
+  if (webDone && !hasEphemeralArmed(cfg, s.identity)) setEphemeralArmed(cfg, s.identity)
+  if (ephemeral && webDone !== false && hasEphemeralArmed(cfg, s.identity) && ageSecs > cfg.ephemeralQuietSecs) {
     kill(sock, s.identity, 'supervise-ephemeral-done')
     clearEphemeralArmed(cfg, s.identity)
     removeSessionState(cfg, s.identity)
@@ -1808,6 +1855,10 @@ function superviseOnePeer(s: SessionState, ctx: SuperviseCtx): SuperviseOutcome 
     }
   }
   if (ageSecs > cfg.idleSecs) {
+    // An in-flight claim must not lose the selected parent between the
+    // last age sample and the native RPC. Operator stop is checked earlier.
+    if (s.runtime === 'codex' && cfg.supervisorRunDir && hasPendingDialog(cfg.supervisorRunDir,s.personality))
+      return { identity: s.identity, action:'alive', reason:'native dialog acceptance pending' }
     // LIMIT HOLD (docs/19 §9) — a session stopped by an exhausted model limit that STATED its reset is
     // not idle, it is waiting: keep it (warm context; the runtime's own continuation gets to fire) until
     // the reset + grace. Bounded in limitpark.ts; past the bound the reap proceeds and the limit-resume
@@ -1854,7 +1905,7 @@ export function superviseTick(cfg: LifecycleConfig, deps: SuperviseDeps = {}): S
   const nowMs = deps.nowMs ?? Date.now()
   const lastTurnMt =
     deps.lastTurnMtime ??
-    ((rt: string, c: string, p?: string) => getAdapter(rt as Runtime).lastTurnMtime(c, p ? { personality: p, env } : undefined))
+    ((rt: string, c: string, p?: string) => getAdapter(rt as Runtime).lastTurnMtime(c, p ? { personality: p, env, supervisorRunDir: cfg.supervisorRunDir } : undefined))
   const childActivityMt =
     deps.childActivityMtime ?? ((rt: string, c: string) => getAdapter(rt as Runtime).childActivityMtime?.(c) ?? null)
   // Default seams bind the injected env so a sandboxed tick never reads/kills the real fleet.
@@ -2078,6 +2129,8 @@ export {
 
 export interface DrainDeps {
   env?: NodeJS.ProcessEnv
+  waitDialog?: typeof waitDialog
+  dispatchDialog?: typeof dispatchDialog
   /** Injectable wake (tests); default wakeOrSpawn. */
   wakeFn?: (args: WakeArgs, deps: WakeDeps) => Promise<WakeResult>
 }
@@ -2192,6 +2245,38 @@ async function drainEphemeralQueueInner(cfg: LifecycleConfig, personality: strin
   )
   const wake = deps.wakeFn ?? wakeOrSpawn
   const acceptedAtMs = Date.now()
+  if (item.dialogClientId) {
+    const runDir = cfg.supervisorRunDir
+    if (!runDir || runtime !== 'codex' || deliveryRuntime !== runtime) return null
+    let result: WakeResult | null = null
+    const consumed = await consumeDialog({
+      runDir, env, peer: personality, clientId: item.dialogClientId,
+      prepare: async cwd => {
+        const allowed = () => {
+          const target = findPeer(readPeersIndex({ env }), personality)
+          return eligible() && !isLaunchdManaged(personality, env) && !readLimitPark(cfg, identity) &&
+            target?.intelligence === 'artificial' && target.cwd === cwd && target.runtimes.includes('codex') && isEphemeralPeer(cwd)
+        }
+        if (!allowed()) return
+        const previous = latestBinding(runDir, identity)
+        result = await wake({ personality, runtime: 'codex', task: '', workInput: true, suppressInitialPrompt: true, resume: false }, { cfg, env })
+        if (result.status !== 'READY' || !result.woke || result.taskDelivered === false || !allowed()) return
+        const b = await (deps.waitDialog ?? waitDialog)(runDir, identity)
+        // A concurrent wake, /new or resume is not a clean slot for this job.
+        const bindings = readIndex(runDir, identity).intervals
+        if (b.generation === previous?.generation || b.startedAt < acceptedAtMs || b.to != null ||
+            bindings.at(-1)?.epoch !== b.epoch ||
+            bindings.some(x => x.epoch !== b.epoch && (x.generation === b.generation || x.threadId === b.threadId)) ||
+            !allowed()) return
+        return b
+      },
+      dispatch: d => (deps.dispatchDialog ?? dispatchDialog)(runDir, identity, d),
+    })
+    // A failed wake is retriable. Once the RPC was claimed (including
+    // uncertain outcome), only the journal may reconcile, never resubmit.
+    if (consumed) removeEphemeralTask(cfg, identity, item.seq)
+    return result
+  }
   const result = await wake({ personality, runtime: deliveryRuntime, topic: item.topic, task: item.task,
     // untilMs gates transfer INTO custody, not execution of an already accepted FIFO job.
     deliveryOrigin: service ? {...service,untilMs:undefined} : item.deliveryOrigin,
@@ -2291,12 +2376,12 @@ export async function folderLaunch(opts: FolderLaunchOptions): Promise<WakeResul
  * anchored) because last-active-by-mtime is hidden state and unreliable for codex
  * (rollout flushed only on a real turn). Kept as a diagnostic / `list` helper.
  */
-export function lastActiveRuntime(peer: PeerRecord, cfg: LifecycleConfig): Runtime | undefined {
+export function lastActiveRuntime(peer: PeerRecord, cfg: LifecycleConfig, env: NodeJS.ProcessEnv = process.env): Runtime | undefined {
   let best: Runtime | undefined
   let bestMt = -1
   for (const rt of peer.runtimes) {
     try {
-      const mt = getAdapter(rt).newestActivityMtime(peer.cwd, { personality: peer.personality })
+      const mt = getAdapter(rt).newestActivityMtime(peer.cwd, { personality: peer.personality, env, supervisorRunDir: cfg.supervisorRunDir })
       if (mt !== null && mt > bestMt) {
         bestMt = mt
         best = rt

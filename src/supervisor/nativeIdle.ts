@@ -6,6 +6,8 @@ import { spawnSync } from 'node:child_process'
 import { transcriptSlug } from '../launch/adapters/claude.ts'
 import { readSessionSlices } from '../daemon/sessionfiles.ts'
 import { readFirstLine } from '../launch/adapters/transcriptTail.ts'
+import { bindingForChild } from '../dialog/binding.ts'
+import { codexParentMeta } from '../launch/codexTurn.ts'
 import type { FenceCode, MetricCode } from './assessmentReason.ts'
 import type { ReloadReply } from './reload.ts'
 const canonical = (p: string): string => { try { return realpathSync(p) } catch { return p } }
@@ -40,11 +42,13 @@ export function strictClaudeIdle(text: string): { idle: boolean; at: number; use
   return { idle, at, userAt }
 }
 
-export function strictCodexIdle(text: string): { idle: boolean; at: number; userAt: number } {
+export function strictCodexIdle(text: string, threadId?: string): { idle: boolean; at: number; userAt: number } {
   let at = 0, idle = false, userAt = 0
   for (const line of text.split('\n')) {
     try {
       const r = JSON.parse(line)
+      if (threadId && r.type === 'event_msg' && r.payload?.thread_id != null && r.payload.thread_id !== threadId)
+        return { idle: false, at: 0, userAt: 0 }
       const nativeUser = r.payload?.type === 'user_message' || (r.payload?.type === 'item_completed' && r.payload.item?.type === 'UserMessage')
       if (r.type === 'event_msg' && nativeUser && Number.isFinite(Date.parse(r.timestamp))) userAt = Math.max(userAt, Date.parse(r.timestamp))
       if (r.type !== 'event_msg' || !['task_started', 'task_complete', 'turn_aborted'].includes(r.payload?.type)) continue
@@ -85,11 +89,11 @@ export function nativeIdle(args: { runtime: string; childPid: number; cwd: strin
     if (runtime === 'codex') {
       const session = codexNativeSession(childPid, cwd, env, report)
       if (!session) return pending('current Codex rollout is not uniquely identifiable')
-      const { file, meta } = session
-      const slice = readSessionSlices(file, 1024 * 1024)
-      const turn = strictCodexIdle(slice?.tail ?? '')
+      const { file, meta, key } = session
+      const slice = readSessionSlices(file, 1024 * 1024, key)
+      const turn = strictCodexIdle(slice?.tail ?? '', meta.payload.id)
       if (turnBlocked(slice, turn)) return pending('native Codex turn is busy or has unrecorded input')
-      return { ok: true, resumeRef: meta.payload.id, nativeFile: file, terminalMs: turn.at, userMs: turn.userAt, ...nativeMetrics(runtime, file) }
+      return { ok: true, resumeRef: meta.payload.id, nativeFile: file, terminalMs: turn.at, userMs: turn.userAt, ...nativeMetrics(runtime, file, key) }
     }
     return pending(`no native idle gate for ${runtime}`)
   } catch { return pending('native idle evidence is unavailable') }
@@ -98,6 +102,19 @@ export function nativeIdle(args: { runtime: string; childPid: number; cwd: strin
 export function codexNativeSession(childPid: number, cwd: string, env: NodeJS.ProcessEnv, report?: (code: FenceCode) => undefined) {
   try {
     const base = canonical(env.CODEX_HOME || join(env.HOME!, '.codex'))
+    if (env.IAPEER_CODEX_DIALOG === '1') {
+      // The remote TUI no longer owns the rollout FD. There may be other
+      // loaded roots on its server, so a missing binding must not fall
+      // through to lsof (or use another thread's terminal event).
+      const b = bindingForChild(childPid, cwd, env)
+      if (!b?.fileKey || b.tuiPid !== childPid || (env.PEER_IDENTITY && b.identity !== env.PEER_IDENTITY) ||
+          (env.IAPEER_HOST_TOKEN && b.hostToken !== env.IAPEER_HOST_TOKEN) ||
+          !canonical(b.path).startsWith(join(base, 'sessions') + '/')) return report?.('codex-no-rollout')
+      const meta = JSON.parse(readFirstLine(b.path) ?? '{}')
+      if (!codexParentMeta(meta, b.threadId)) return report?.('codex-meta-id')
+      if (canonical(meta.payload.cwd) !== canonical(cwd)) return report?.('codex-meta-cwd')
+      return { file: b.path, meta, key: b.fileKey }
+    }
     // The runtime holds its own rollout open. Neither APFS iteration order nor mtime identifies
     // that rollout safely. No open rollout / several rollouts -> no destructive action.
     const r = spawnSync('/usr/sbin/lsof', ['-Fn', '-a', '-p', String(childPid)], { encoding: 'utf8', timeout: 1000 })
@@ -124,8 +141,8 @@ export function codexNativeSession(childPid: number, cwd: string, env: NodeJS.Pr
     catch { return report?.('codex-meta-read') }
     if (meta?.type !== 'session_meta') return report?.('codex-meta-type')
     if (typeof meta.payload?.cwd !== 'string' || canonical(meta.payload.cwd) !== canonical(cwd)) return report?.('codex-meta-cwd')
-    if (typeof meta.payload?.id !== 'string') return report?.('codex-meta-id')
-    return { file: files[0]!, meta }
+    if (typeof meta.payload?.id !== 'string' || !codexParentMeta(meta)) return report?.('codex-meta-id')
+    return { file: files[0]!, meta, key: undefined }
   } catch { return report?.('codex-enumeration') }
 }
 
@@ -160,12 +177,12 @@ function usage(runtime: string, tail: string): number | MetricCode {
   return 'usage-missing'
 }
 
-export function nativeMetrics(runtime: string, file?: string) {
+export function nativeMetrics(runtime: string, file?: string, expectedKey?: string) {
   if (!file) return {}
   try {
     const head = JSON.parse(readFirstLine(file) ?? '{}')
     const start = Date.parse(head.payload?.timestamp ?? head.timestamp)
-    const slice = readSessionSlices(file, 1024 * 1024)
+    const slice = readSessionSlices(file, 1024 * 1024, expectedKey)
     const value = slice ? usage(runtime, slice.tail) : 'usage-tail-unavailable' as const
     return { sessionStartedMs: Number.isFinite(start) ? start : undefined,
       ...(typeof value === 'number' ? { contextTokens: value } : { metricDiagnostic: value }) }

@@ -275,6 +275,10 @@ export async function runSupervisorCli(argv: string[]): Promise<number> {
   const [cmd, a, b] = argv
   const runDir = runDirFrom(argv)
   switch (cmd) {
+    case 'codex-owner-guard': {
+      const { runOwnerGuard } = await import('./codexOwnerGuard.ts')
+      return runOwnerGuard(a!, argv.slice(2))
+    }
     case 'daemon': {
       // Serving seam (slice b): a serve-spec → serve the launch-composed argv/env/cwd; else bare.
       const serve = readServeSpec(runDir, a!)
