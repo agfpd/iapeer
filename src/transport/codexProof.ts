@@ -2,7 +2,7 @@ import { realpathSync } from 'node:fs'
 import { isDeliveryUuid } from '../core/deliveryOrigin.ts'
 import { readAcceptance, type AcceptanceRecord } from '../launch/acceptanceStore.ts'
 import { codexReceiptBaseline } from '../launch/codexDelivery.ts'
-import { normalizeSubmission, readCodexTurn } from '../launch/codexTurn.ts'
+import { readCodexTurn } from '../launch/codexTurn.ts'
 import { hostRunDir } from '../launch/ptyHost.ts'
 import { codexCompletion } from './codexCompletion.ts'
 import { selectedDialog } from '../dialog/selection.ts'
@@ -24,8 +24,7 @@ export function codexAssessmentProof(e: ProcessedProbe, env: NodeJS.ProcessEnv, 
   const ref = { rollout: b.path, rolloutId: b.threadId, rolloutKey: b.fileKey }
   const turn = readCodexTurn(ref, a.offset, e.rendered, e.ts, undefined, b)
   if (!turn) return
-  const full = normalizeSubmission(e.rendered)
-  const end = codexCompletion(turn.rows, s => normalizeSubmission(s) === full, e.ts, beforeMs)
+  const end = codexCompletion(turn.rows, turn.carries, e.ts, beforeMs)
   return { processed: turn.processed, terminal: end?.terminal === true, success: end?.success === true }
 }
 
@@ -68,8 +67,7 @@ export function nativeCodexProof(e: ProcessedProbe, env: NodeJS.ProcessEnv, befo
     const turn = readCodexTurn(ref, selected.offset, r.message, e.afterMs, undefined, selected.dialog)
     if (!turn) return
     if (selected.dialog?.to != null && turn.inputOffset >= selected.dialog.to) return
-    const full = normalizeSubmission(r.message)
-    const end = codexCompletion(turn.rows, s => normalizeSubmission(s) === full, e.afterMs, beforeMs)
+    const end = codexCompletion(turn.rows, turn.carries, e.afterMs, beforeMs)
     const input = { ...selected.ref, turnId: turn.turnId, inputOffset: turn.inputOffset }
     // Once a sweep observes a queued input's turn, an in-place rewrite
     // cannot silently bind that same submission to a later turn.

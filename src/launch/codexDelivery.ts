@@ -11,7 +11,8 @@ import { captureHostState } from '../supervisor/capture.ts'
 import { randomUUID } from 'node:crypto'
 import { pidStartToken } from '../supervisor/paths.ts'
 import { acceptancePath, writeAcceptance, type AcceptanceRecord, type ReceiptSnapshot, type CodexInputRef } from './acceptanceStore.ts'
-import { codexParentMeta, codexUserRecordCarries, fileKey, normalizeSubmission as normalize, readCodexTurn, tuiUserItem } from './codexTurn.ts'
+import { codexParentMeta, codexUserRecordCarries, fileKey, readCodexTurn, tuiUserItem } from './codexTurn.ts'
+import { submissionId } from './codexHistory.ts'
 import { activeBinding, latestBinding, readIndex } from '../dialog/binding.ts'
 import { boundRollout } from '../dialog/selection.ts'
 import type { DialogBinding } from '../dialog/types.ts'
@@ -86,48 +87,32 @@ export function dialogReceiptSnapshot(home: string, cwd: string, binding: Dialog
 /** Snapshot offsets BEFORE paste. A later session file is included from zero (fresh rollouts are lazy). */
 export function codexReceiptBaseline(home: string, cwd: string, message: string, saved?: ReceiptSnapshot, rollout = saved?.rollout, runDir?: string) {
   const root = join(home, 'sessions'), target = canonical(cwd)
-  const candidates = (): string[] => {
+  const candidates = (historyId?: string): string[] => {
     if (rollout) return [rollout] // only for the pre-paste offsets; select() validates the header
     const out: string[] = []
+    // The history ID narrows a lookup, never the pre-paste snapshot. Check
+    // every matching filename for ambiguity, but don't open/stat unrelated
+    // sessions for every unpinned receipt in a long turn.
+    const suffix = historyId ? '-' + historyId + '.jsonl' : '.jsonl'
     const visit = (dir: string) => {
       let entries
       try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
       for (const e of entries) {
         const p = join(dir, e.name)
         if (e.isDirectory()) visit(p)
-        else if (e.name.endsWith('.jsonl') && canonical(codexSessionCwd(p) ?? '') === target) out.push(p)
+        else if (e.name.endsWith(suffix) && canonical(codexSessionCwd(p) ?? '') === target) out.push(p)
       }
     }
     visit(root); return out
   }
   const offsets = new Map(saved?.offsets ?? candidates().map(p => [p, size(p)] as [string, number]))
   const history = join(home, 'history.jsonl'), historyOffset = saved?.historyOffset ?? size(history)
-  // History must describe a single post-baseline submission. A bad slice
-  // isn't an empty history: it could be hiding a conflicting session.
-  function submissionId(): string | null | undefined {
-    try {
-      if (!Number.isSafeInteger(historyOffset) || historyOffset < 0) return
-      if (!existsSync(history)) return historyOffset === 0 ? null : undefined
-      if (statSync(history).size === historyOffset) return null
-      const text = tail(history, historyOffset)
-      if (!text.endsWith('\n')) return
-      let id: string | null = null
-      for (const line of text.split('\n')) {
-        if (!line.trim()) continue
-        const r = JSON.parse(line)
-        if (typeof r?.text !== 'string' || normalize(r.text) !== normalize(message)) continue
-        if (id !== null || typeof r.session_id !== 'string' || !r.session_id) return
-        id = r.session_id
-      }
-      return id
-    } catch { return }
-  }
 
   // Recheck the original header, not a cached cwd or an inherited later
   // session_meta. A contradictory pin is never permission to try a sibling.
-  function select(requireHistory: boolean) {
+  function select(requireHistory: boolean, delivered = false) {
     try {
-      const id = submissionId()
+      const id = submissionId(history, historyOffset, message, delivered)
       let dialog: DialogBinding | undefined
       const pin = saved?.dialog
       if (pin) {
@@ -142,7 +127,7 @@ export function codexReceiptBaseline(home: string, cwd: string, message: string,
       }
       const selected = dialog?.path ?? rollout
       if (id === undefined || (!id && (requireHistory || !selected))) return
-      const files = selected ? [selected] : candidates().filter(f => f.endsWith(`-${id}.jsonl`))
+      const files = selected ? [selected] : candidates(id!)
       const [path] = files
       if (!path || files.length !== 1 || !canonical(path).startsWith(canonical(root) + '/')) return
       if (requireHistory && !path.endsWith(`-${id}.jsonl`)) return
@@ -167,7 +152,7 @@ export function codexReceiptBaseline(home: string, cwd: string, message: string,
   let observed: CodexInputRef | undefined
   return {
     snapshot: { rollout, rolloutKey: saved?.rolloutKey, rolloutId: saved?.rolloutId, dialog: saved?.dialog, offsets: [...offsets.entries()], historyOffset },
-    session: () => select(false),
+    session: () => select(false, true),
     binding: () => observed,
     landed: () => {
       const selected = select(false)

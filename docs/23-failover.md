@@ -57,6 +57,24 @@ the accepting rollout and turn. A copied prompt in a child or a later
 refusal cannot claim the original task. This is an additional constraint,
 never a substitute for the independent no-work proof.
 
+Settling accepted Codex inputs is separate from proving safe replay. A
+single turn can exceed the 16 MiB tail, even before its last steer. For
+completion, scan the selected parent in complete JSONL records through
+the observed boundary, sharing one in-memory index for an unchanged
+snapshot. Validate each receipt independently against its own pre-input
+offset, exact native user, mirrors, generation and turn. Missing or conflicting
+evidence is still unknown. This does not relax the bounded no-work gate
+above, prove a queued input ran, or permit retiring other unfinished work.
+
+The reader includes 16 MiB **before the receipt baseline** (an earlier
+copy vetoes a match), widening backwards if necessary to recover a turn
+start or previous usage sample. It discards the cached view on any file
+version change, including append. Reads are synchronous and chunked;
+the cost of a cold scan still scales with that evidence interval. A
+single rollout record above 16 MiB, history line above 2 MiB, exhausted
+index budget, rotation, torn record or conflicting binding fails closed.
+The immediate paste/queue gates keep their smaller read budgets.
+
 Several messages may fail between detector sweeps. Endpoint health uses the newest
 error, but custody recovers each task's **own** native refusal by its unique input
 marker. A batch with no model work is transferred in receipt order, once per task;
