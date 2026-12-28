@@ -11,6 +11,8 @@ import { join } from 'path'
 import { composeSystemPrompt, gatherPromptInput } from './composeSystemPrompt.ts'
 import type { ComposePromptInput, PromptDomainBlock, PublicPeerSummary } from './types.ts'
 
+const notificationRule = 'For future notifications to yourself or another peer, use send_to_peer with watcher (one event or a subscription) or timer (scheduled messages), if listed. When only waiting remains, rely on an expected reply or arrange a wake-up, then end your turn instead of polling.'
+
 const base: Omit<ComposePromptInput, 'peers' | 'pluginDomains'> = {
   personality: 'iapeer',
   description: 'impl',
@@ -206,7 +208,7 @@ describe('composeSystemPrompt — layer 5 (doctrine fragments)', () => {
 // gatherPromptInput — FS discovery over ~/.iapeer + <cwd>/.iapeer
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('gatherPromptInput — FS discovery of all 4 layers', () => {
+describe('gatherPromptInput — FS discovery and prompt assembly', () => {
   let root: string
   let globalRoot: string
   let cwd: string
@@ -336,10 +338,12 @@ describe('gatherPromptInput — FS discovery of all 4 layers', () => {
     })
   })
 
-  test('CHECKPOINT — the assembled prompt of a real peer contains all 4 layers, in order', () => {
+  test('the assembled prompt of a configured peer contains all five layers in order', () => {
     const prompt = composeSystemPrompt(gather())
     // Layer 1
     expect(prompt).toContain('---\npersonality: "iapeer"')
+    expect(prompt.split('\n').filter(line => line === notificationRule)).toHaveLength(1)
+    expect(prompt.indexOf(notificationRule)).toBeLessThan(prompt.indexOf('<!--'))
     // Layer 2
     expect(prompt).toContain('GLOBAL DOCTRINE')
     expect(prompt).toContain('LOCAL ROLE')
@@ -387,13 +391,12 @@ describe('gatherPromptInput — FS discovery of all 4 layers', () => {
     expect(input.pluginDomains).toEqual([])
     expect(input.promptFragments).toEqual([]) // no fragments/ subdir → empty layer
     expect(input.peers).toEqual([])
-    // composes to the YAML block + the always-present Layer-1 on-host docs pointer
-    // (no doctrine, no layers); the per-file assembly normalizes trailing newlines.
+    // The renderer needs neither user content nor notifier peers for Layer 1.
     const prompt = composeSystemPrompt(input)
     expect(prompt).not.toContain('## Known peers')
     expect(prompt).not.toContain('<!--') // no files → no markers
     expect(prompt).toContain('---\n\niapeer reference docs are on this host at ~/.iapeer/docs/')
-    expect(prompt.endsWith('guessing.\n')).toBe(true)
+    expect(prompt.endsWith(`guessing.\n\n${notificationRule}\n`)).toBe(true)
     expect(prompt.endsWith('\n\n')).toBe(false)
   })
 

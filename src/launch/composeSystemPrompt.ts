@@ -1,9 +1,5 @@
-// composeSystemPrompt — GOLDEN-equivalent TS reimplementation of the jq
-// doctrine-merge in Persistent-Peer/bin/claude-start.sh:264-290. Produces the
-// merged peer system prompt that --system-prompt-file / model_instructions_file
-// consume: a YAML identity block (dynamic facts) + global doctrine (optional) +
-// per-peer doctrine. Byte-for-byte equivalent to the bash/jq output — see the
-// byte-layout notes below.
+// Shared system prompt for all agent runtimes. The YAML prefix preserves the
+// exact jq layout from Persistent-Peer/bin/claude-start.sh:264-290.
 //
 // Ownership: launch (HOW to bring up ONE session); NO currency on this path.
 // Contract is FROZEN in ./types.ts (ComposePromptInput / ComposeSystemPrompt).
@@ -75,7 +71,7 @@ function hasContent(s: string | undefined): s is string {
  * Compose the merged system prompt: the YAML identity block (Layer 1) followed by
  * every file-sourced layer rendered PER FILE — each injected `.md` prefixed by a
  * path marker (`<!-- <path> -->`). Layers, general → specific:
- *   1. YAML identity block (synthesized, no marker) — byte-for-byte the jq layout.
+ *   1. YAML identity block (exact jq layout) and built-in guidance, no markers.
  *   2. IAPEER.md doctrine: global then local, each its own marked section.
  *   3. Normalized peer registry (generated, no marker).
  *   4. Other `<DOMAIN>.md` at the .iapeer root — each half (global, local) marked.
@@ -100,7 +96,7 @@ export function composeSystemPrompt(input: ComposePromptInput): string {
     // jq's final "" array element → the bare blank line after the closing '---'.
     '\n'
 
-  // The YAML identity block is the only Layer-1 section (synthesized, no marker).
+  // Layer 1 is built in, independent of the operator's files and installed peers.
   const sections: string[] = [yaml]
 
   // Host-context pointer to the on-host ecosystem docs (FU6). Each package's install
@@ -109,6 +105,7 @@ export function composeSystemPrompt(input: ComposePromptInput): string {
   // instead of guessing. Synthesized Layer-1 fact (no marker). Wording: owner-approved.
   sections.push(
     'iapeer reference docs are on this host at ~/.iapeer/docs/ — one folder per package (start at iapeer/README.md). Consult them for how iapeer works instead of guessing.',
+    'For future notifications to yourself or another peer, use send_to_peer with watcher (one event or a subscription) or timer (scheduled messages), if listed. When only waiting remains, rely on an expected reply or arrange a wake-up, then end your turn instead of polling.',
   )
 
   // Layer 2 — IAPEER.md doctrine, GLOBAL then LOCAL (general → specific), each its
@@ -137,8 +134,7 @@ export function composeSystemPrompt(input: ComposePromptInput): string {
 
   // Normalize every seam to exactly one blank line: strip each section's trailing
   // newlines, join with '\n\n', end with a single '\n'. Robust to whether source
-  // files carried trailing newlines. A bare-doctrine peer is now [YAML, local
-  // IAPEER.md] → two sections, so it always carries its doctrine's path marker.
+  // files carried trailing newlines.
   return sections.map(section => section.replace(/\n+$/, '')).join('\n\n') + '\n'
 }
 

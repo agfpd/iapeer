@@ -11,7 +11,8 @@ Claude and Codex have their own built-in system prompt — the one that makes th
 The swap goes through each runtime's standard mechanism:
 
 - **Claude** — the `--system-prompt-file <file>` flag;
-- **Codex** — the `model_instructions_file` setting (`codex -c model_instructions_file=<file>`), which replaces the compiled base instructions.
+- **Codex** — the `model_instructions_file` setting (`codex -c model_instructions_file=<file>`), which replaces the compiled base instructions;
+- **OpenCode** — the [`agent.iapeer.prompt` setting](20-opencode.md).
 
 Infrastructure runtimes (Telegram, notifier) get no system prompt — they aren't language models, there's nothing to fill for them.
 
@@ -20,18 +21,20 @@ Infrastructure runtimes (Telegram, notifier) get no system prompt — they aren'
 The prompt is assembled from layers, general to specific. Each layer, when empty, simply drops out — no stray sections appear.
 
 ```text
-1. Identity block (YAML)             ← system, always fresh
+1. Identity (YAML) + built-in guidance ← system, always fresh
 2. IAPEER.md doctrine                 ← human: shared + personal
 3. Peer registry                      ← system: who else is on the team
 4. Domain files (any .md by name)     ← human / plugin
 5. Doctrine fragments                 ← primitive plugins, machine-generated
 ```
 
-### Layer 1 — the identity block
+### Layer 1 — identity and built-in guidance
 
 A dynamic YAML block at the top of the prompt. The system synthesizes it on each launch from the peer profile and host facts: name, description, working folder, platform, OS version, user, machine name, today's date. Values are escaped, so colons, quotes, and newlines in the description don't break the markup.
 
-This layer is always fresh — the date and host facts are substituted anew on each launch.
+After the YAML, iapeer points to the local documentation and explains how to request future notifications for yourself or another peer. If listed in the registry, contact `watcher` via `send_to_peer` for a single event or a subscription, or `timer` for scheduled messages. When only waiting remains, rely on an expected reply or arrange a wake-up, then end the turn instead of polling.
+
+This guidance needs no manual setup. `create` and `init` create the local `.iapeer/IAPEER.md` marker. Even an empty marker enables prompt assembly, with or without a host doctrine. A bare test session without the local file skips assembly.
 
 ### Layer 2 — the IAPEER.md doctrine
 
