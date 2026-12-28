@@ -67,6 +67,7 @@ import { getAdapter } from '../launch/index.ts'
 import { hostRunDir, hostSessionAlive, hostSessionToken } from '../launch/ptyHost.ts' // pty-only: attach via the supervisor client
 import { unfinishedInflight, type InflightEntry } from '../lifecycle/inflight.ts'
 import { busyDialog } from '../dialog/input.ts'
+import { closedCodexActivityMs } from '../daemon/sessionfiles.ts'
 import { pinRoute, sameWebRoute } from '../dialog/route.ts'
 import { deliveryCompleted } from '../transport/index.ts'
 import { runSupervisorClient } from '../supervisor/client.ts' // @xterm-free attach client (both reattach port-deps baked in)
@@ -127,7 +128,7 @@ export interface RuntimeStatus {
 export interface PeerListing {
   personality: string
   default_runtime: Runtime
-  /** Runtime with the freshest activity (what `attach` resumes); undefined if none. */
+  /** Runtime with the freshest activity; display only, not a resume decision. */
   last_active_runtime?: Runtime
   /** Epoch-ms of that freshest activity (the dashboard's ACTIVE age column);
    *  undefined when no runtime has an activity proxy. */
@@ -149,7 +150,7 @@ export interface CliEnvOptions {
 /**
  * Gather the peer listing: one row per registered peer, per-runtime liveness (live
  * via tmux has-session / stopped via the C1 durable flag / else asleep) and the
- * last-active runtime by transcript-mtime (the same proxy `attach` keys on).
+ * last-active runtime by transcript mtime or witnessed closed Codex activity.
  */
 export function listPeers(opts: CliEnvOptions = {}): PeerListing[] {
   const env = opts.env ?? process.env
@@ -171,6 +172,7 @@ export function listPeers(opts: CliEnvOptions = {}): PeerListing[] {
     for (const rt of peer.runtimes) {
       try {
         const mt = getAdapter(rt).newestActivityMtime(peer.cwd, { personality: peer.personality, env })
+          ?? (rt === 'codex' ? closedCodexActivityMs(env, hostRunDir(env), peer.personality, peer.cwd) : null)
         if (mt !== null && mt > bestMt) {
           bestMt = mt
           lastActive = rt

@@ -23,12 +23,14 @@
 // scans forward until the first newline (bounded), so it is correct at any doctrine size and
 // costs one extra chunk read only for the files that need it.
 
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { codexParentMeta, fileKey } from '../launch/codexTurn.ts'
 import type { DialogBinding } from '../dialog/types.ts'
-import { selectedDialog } from '../dialog/selection.ts'
-import { realpathSync } from 'node:fs'
+import { readIndex } from '../dialog/binding.ts'
+import { boundRollout, selectedDialog } from '../dialog/selection.ts'
 
 export interface DialogWatchScope {
   env?: NodeJS.ProcessEnv
@@ -192,6 +194,39 @@ export function readCodexWatch<T>(
   } catch { /* an unreadable rollout is not evidence */ }
   finally { if (fd !== undefined) closeSync(fd) }
   return null
+}
+
+/** Listing only. Growth after close revokes resume, not the witnessed
+ * [from,to) history. Never return a file, a grant or a live turn state. */
+export function closedCodexActivityMs(env: NodeJS.ProcessEnv, runDir: string, peer: string, cwd: string): number | null {
+  const id = 'codex-' + peer
+  const selected = selectedDialog(env, id, runDir)
+  if (selected?.to == null || selected.fileKey || selected.from === selected.to) return null
+  try {
+    // Revalidate the journal's original pin, not a replacement at the same
+    // path, an older epoch, or a different rollout sharing this cwd.
+    const b = readIndex(runDir, id).intervals.at(-1)
+    if (!b || b.epoch !== selected.epoch || b.to !== selected.to) return null
+    const home = env.CODEX_HOME || join(env.HOME || homedir(), '.codex')
+    const file = boundRollout(b, home, cwd)
+    if (!file || file.size <= b.to) return null
+
+    let tail = true
+    return readCodexWatch(b.path, 128 * 1024, text => {
+      const rows = text.split('\n')
+      if (tail) rows.pop() // a row cut by closure is not a witnessed record
+      tail = false
+      for (const line of rows.reverse()) {
+        let row
+        try { row = JSON.parse(line) } catch { continue }
+        if (row?.type !== 'event_msg' && row?.type !== 'response_item') continue
+        if (row.payload?.thread_id != null && row.payload.thread_id !== b.threadId) continue
+        const ms = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : row.timestamp
+        if (Number.isFinite(ms)) return ms
+      }
+      return null
+    }, 4 * 1024 * 1024, b)
+  } catch { return null }
 }
 
 export interface SessionSlices {

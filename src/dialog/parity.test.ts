@@ -2,9 +2,12 @@
 // lifecycle and watcher readers against synthetic roots under a private HOME.
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { listPeers } from '../cli/index.ts'
+import { buildFleetSnapshot } from '../daemon/fleet.ts'
+import { opencodePaths } from '../opencode/config.ts'
 import { scanMuteEvents } from '../daemon/mutewatch.ts'
 import { processLimitResumes } from '../daemon/limitresume.ts'
 import { upsertPeer } from '../registry/index.ts'
@@ -19,7 +22,7 @@ import { codexParentMeta } from '../launch/codexTurn.ts'
 import { loadLifecycleConfig } from '../lifecycle/index.ts'
 import { readLimitPark, recordLimitPark } from '../lifecycle/limitpark.ts'
 import { nativeIdle } from '../supervisor/nativeIdle.ts'
-import { defaultRunDir, servePath, writePidFile } from '../supervisor/paths.ts'
+import { defaultRunDir, pidPath, servePath, writePidFile } from '../supervisor/paths.ts'
 import { compactDoneBaseline, compactTranscriptHasDone, deliveryCompleted, deliveryLanded, deliveryProcessed } from '../transport/index.ts'
 import { bindingsPath, BindingWriter } from './binding.ts'
 import { newWebClient } from './inputId.ts'
@@ -99,6 +102,35 @@ test('only the TUI parent participates in activity, refusal, native idle and res
   expect(codexAdapter.resolveResume(cwd, ctx()).ok).toBe(false)
   writeFileSync(bindingsPath(runDir, identity), '{broken')
   expect(codexAdapter.resolveResume(cwd, ctx()).ok).toBe(false)
+})
+
+test('Fleet keeps the last witnessed Codex item after parking, not a later append or an older runtime', async () => {
+  await upsertPeer({ runtime: 'codex', runtimes: ['codex', 'opencode'], personality: peer, cwd }, { env })
+  const row = () => buildFleetSnapshot(env, loadLifecycleConfig(env), { listPeers }, at).peers[0]
+  const id = randomUUID()
+  writeFileSync(path(id), header(id) + event('task_complete', 1))
+  select(id) // resume: the old prefix is outside this interval
+  appendFileSync(path(id), event('task_started', 2)
+    + event('item_completed', 3, { thread_id: id, item: { type: 'CommandExecution' } }))
+  writer.clear()
+  rmSync(pidPath(runDir, identity))
+  appendFileSync(path(id), event('token_count', 4) + event('task_complete', 5))
+  expect(row()).toMatchObject({ last_active_runtime: 'codex', last_active_ms: at + 3 })
+
+  const oc = opencodePaths(peer, { env })
+  mkdirSync(oc.dir, { recursive: true })
+  writeFileSync(oc.events, '{}\n')
+  const old = new Date(Date.UTC(2026, 10, 21))
+  utimesSync(oc.events, old, old)
+  expect(row()).toMatchObject({ last_active_runtime: 'codex', last_active_ms: at + 3 })
+  expect(selectedDialog(env, identity)?.fileKey).toBeUndefined()
+  expect(codexAdapter.resolveResume(cwd, ctx()).ok).toBe(false)
+  expect(codexAdapter.newestActivityMtime(cwd, ctx())).toBeNull()
+  expect(codexAdapter.lastTurnMtime(cwd, ctx())).toBeNull()
+
+  renameSync(path(id), path(id) + '.old')
+  writeFileSync(path(id), readFileSync(path(id) + '.old')) // same bytes, different inode
+  expect(row()).toMatchObject({ last_active_runtime: 'opencode', last_active_ms: old.getTime() })
 })
 
 test('binding is not a blanket source allowlist', () => {
