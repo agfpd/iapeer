@@ -142,6 +142,14 @@ It never replays on a lost response.
   crash or status unknown-id is never proof of rejection.
 * 2 not-accepted: positive refusal of an attempt before input; status
   unknown-id is a lookup miss only. 3 conflict: reused ID, changed tuple.
+  Status can close an expired preparation (120 s) or its old
+  review/native-unconfirmed as not-accepted/prepare-failed. This requires
+  an intact pre-dispatch record: no pin, baseline, native identifiers,
+  item evidence or consumed ticket. Closing it atomically excludes a
+  late dispatch claim, including a pre-upgrade writer: the first such
+  closure also installs a SQLite guard against reopening a refused
+  preparation as sending. Neither elapsed time nor a missing ticket alone
+  proves refusal. No automatic resend.
 * 4 unsupported **before custody only**: legacy-runtime selects the old
   Claude/OpenCode route with the specified --runtime. For legacy-host,
   only dialog legacy with the returned hostToken can address that exact

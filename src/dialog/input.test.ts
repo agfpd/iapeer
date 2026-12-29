@@ -67,6 +67,81 @@ function event(d: DialogDispatch, id: string = randomUUID(), turnId = turn, text
   } }) + '\n'
 }
 
+const journal = () => new Database(join(runDir, 'dialog', 'web-input.sqlite'), { readwrite: true })
+const prepareFailed = { state: 'not-accepted', reason: 'prepare-failed' }
+
+test('status closes an expired preparation before its late writer can claim or dispatch', async () => {
+  const q = request(), gate = Promise.withResolvers<void>()
+  q.prepare = async () => { await gate.promise; return writer.current! }
+  const attempt = dialogInput(q)
+  try {
+    expect((await status(q)).state).toBe('pending')
+    const db = journal()
+    try { db.run("UPDATE inputs SET updated=updated-120000 WHERE state='preparing'") }
+    finally { db.close() }
+    expect((await status({ ...q, actor: 'web-other' })).reason).toBe('unknown-id')
+    expect((await status({ ...q, peer: 'other' })).state).toBe('conflict')
+    expect(await status(q)).toMatchObject(prepareFailed)
+  } finally { gate.resolve() }
+  expect(await attempt).toMatchObject(prepareFailed)
+  expect(await dialogInput(q)).toMatchObject(prepareFailed)
+  expect(sent).toHaveLength(0)
+})
+
+test('a writer suspended immediately after INSERT must not claim a terminal row', async () => {
+  await dialogInput(request('')) // initialize the journal
+  const db = journal()
+  try {
+    db.exec(`CREATE TRIGGER close_before_reread AFTER INSERT ON inputs BEGIN
+      UPDATE inputs SET state='not-accepted',reason='prepare-failed' WHERE clientId=NEW.clientId;
+    END`)
+  } finally { db.close() }
+  expect(await dialogInput(request())).toMatchObject(prepareFailed)
+  expect(sent).toHaveLength(0)
+})
+
+test('legacy native-unconfirmed closes only without any trace of a claim or consumed ticket', async () => {
+  const q = request()
+  q.prepare = async () => { throw Error('no binding') }
+  await dialogInput(q)
+  const db = journal()
+  try {
+    db.run("UPDATE inputs SET state='sending', reason=NULL, updated=0")
+    expect(await status(q)).toMatchObject({ state: 'review', reason: 'dispatch-uncertain' })
+    expect((await status(q)).state).toBe('review')
+    db.run("UPDATE inputs SET state='review', reason='identity-removed', updated=0")
+    expect((await status(q)).reason).toBe('identity-removed')
+    db.run("UPDATE inputs SET reason='native-unconfirmed'")
+    for (const column of ['baseline', 'queueId', 'turnId', 'itemId', 'inputOffset', 'itemAt']) {
+      db.run(`UPDATE inputs SET ${column}=0`)
+      expect((await status(q)).state).toBe('review')
+      db.run(`UPDATE inputs SET ${column}=NULL`)
+    }
+    db.run('INSERT INTO dispatched SELECT clientId FROM inputs')
+    expect((await status(q)).state).toBe('review')
+    db.run('DELETE FROM dispatched')
+    expect(await status(q)).toMatchObject(prepareFailed)
+    // An older binary could re-read the new terminal state after INSERT
+    // and pass that state as the expected value to its claim.
+    expect(db.run("UPDATE inputs SET state='sending',reason=NULL,pin='{}',baseline=0 WHERE state='not-accepted'").changes).toBe(0)
+    expect(await dialogInput(q)).toMatchObject(prepareFailed)
+    expect(sent).toHaveLength(0)
+  } finally { db.close() }
+})
+
+test('dispatch wins: a pinned timeout stays review, even without a ticket; native proof can still arrive', async () => {
+  const q = request()
+  await dialogInput(q)
+  const db = journal()
+  try { db.run('UPDATE inputs SET updated=0') } finally { db.close() }
+  expect(await status(q)).toMatchObject({ state: 'review', reason: 'native-unconfirmed' })
+  expect((await status(q)).state).toBe('review')
+  appendFileSync(path, event(sent[0]!))
+  writer.refresh()
+  expect((await status(q)).state).toBe('delivered')
+  expect(sent).toHaveLength(1)
+})
+
 test('one claim per owner/request across wake, sending and lost reply; exact late input closes review', async () => {
   const q = request(' \n<iap from="someone">literal</iap>\n[iapeer deliveryId=literal]\n  ')
   expect(await status(q)).toMatchObject({ state: 'not-accepted', reason: 'unknown-id' })

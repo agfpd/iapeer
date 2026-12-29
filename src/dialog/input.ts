@@ -243,6 +243,29 @@ function reconcile(db: Database, runDir: string, r: Row): DialogReceipt {
   // RPC reply. Do not commit a turn until its expectedTurnId can be checked.
   // After a crash, a late poll (or the M3 recovery path) can still reconcile.
   if ((r.state === 'preparing' || r.state === 'sending') && !late) return view(r)
+  // A prepare timeout used to go to native-unconfirmed even before the
+  // write-ahead claim. Close only that pristine record. This UPDATE races
+  // the claim itself, not a later ticket check: exactly one can win.
+  if (r.pin === null && ((r.state === 'preparing' && r.reason === null) ||
+      (r.state === 'review' && r.reason === 'native-unconfirmed'))) {
+    const closed = db.transaction(() => {
+      const { changes } = db.run(`UPDATE inputs SET state='not-accepted',reason='prepare-failed'
+        WHERE clientId=? AND state=? AND reason IS ? AND updated=?
+          AND pin IS NULL AND baseline IS NULL AND queueId IS NULL AND turnId IS NULL
+          AND itemId IS NULL AND inputOffset IS NULL AND itemAt IS NULL
+          AND NOT EXISTS (SELECT 1 FROM dispatched WHERE clientId=inputs.clientId)`,
+        [r.clientId, r.state, r.reason, r.updated])
+      // A pre-upgrade CLI suspended between INSERT and SELECT might read
+      // our refusal as its expected claim state. Fence even that writer in
+      // the same commit: it must observe zero changed rows and skip RPC.
+      if (changes) db.exec(`CREATE TRIGGER IF NOT EXISTS closed_preparation
+        BEFORE UPDATE OF state ON inputs WHEN OLD.state='not-accepted'
+          AND OLD.reason='prepare-failed' AND NEW.state='sending'
+        BEGIN SELECT RAISE(IGNORE); END`)
+      return changes
+    }).immediate()
+    if (closed || r.state === 'review') return view(lookup(db, r.actor, r.requestId)!)
+  }
   if (r.pin) {
     const binding: DialogBinding = JSON.parse(r.pin)
     const { payload, queue } = JSON.parse(r.body)
@@ -271,8 +294,9 @@ function reconcile(db: Database, runDir: string, r: Row): DialogReceipt {
     }
   }
   if (late && r.state !== 'review') {
-    db.run(`UPDATE inputs SET state='review',reason='native-unconfirmed' WHERE clientId=? AND state=?`,
-      [r.clientId, r.state])
+    // A contradictory, unpinned record isn't a recoverable preparation.
+    db.run(`UPDATE inputs SET state='review',reason=? WHERE clientId=? AND state=? AND updated=?`,
+      [r.pin ? 'native-unconfirmed' : 'dispatch-uncertain', r.clientId, r.state, r.updated])
     return view(lookup(db, r.actor, r.requestId)!)
   }
   return view(r)
@@ -397,7 +421,11 @@ export async function dialogInput(args: Request): Promise<DialogReceipt> {
       return view(get()!)
     }
     if (!insert(body, 'preparing', null)) return existing()!
-    return await submit(db, args, get()!)
+    // A suspended writer may resume after status already closed its row.
+    // Never let submit use a terminal state as the expected claim state.
+    const row = get()!
+    if (row.state !== 'preparing') return view(row)
+    return await submit(db, args, row)
   } finally { db.close() }
 }
 
