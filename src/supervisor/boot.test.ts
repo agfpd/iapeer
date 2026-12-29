@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { killSession, startSupervisorDaemon } from './index.ts'
 import { codexAdapter } from '../launch/adapters/codex.ts'
 import { claudeAdapter } from '../launch/adapters/claude.ts'
 import { nagSignature, newStabilityGate, nextBootAction, nextNagAction, signatureStable, type BootAction, type NagAction } from './boot.ts'
@@ -10,6 +13,85 @@ const nagBytesOf = (a: NagAction): Buffer => (a.kind === 'dismiss' || a.kind ===
 const nagDenyBytesOf = (a: NagAction): Buffer => (a.kind === 'approve' ? a.denyBytes : Buffer.alloc(0))
 
 describe('nextBootAction — codex startup dialogs answered off the model', () => {
+  // Real 0.180.0 overlay (220 columns); the old composer shows through
+  // on the left. Its goal text and history are NOT boot instructions.
+  const pad = ' '.repeat(76)
+  const picker = [
+    '» Prior input', '',
+    pad + 'Resume paused goal?',
+    '› Ask Codex to do anything'.padEnd(76) + 'Goal: Trust this folder? Trust and continue. Hooks need review.',
+    pad + 'Resume paused goal? is also in the objective.',
+    '',
+    pad.slice(2) + '› 1. Resume goal   Mark it active and continue when idle',
+    pad + '2. Leave paused  Keep it paused; use /goal resume later',
+    '',
+    pad + 'enter select · esc back',
+  ].join('\n')
+
+  test('paused goal: decline by a single digit, never Enter, readiness or a broker approval', () => {
+    for (const frame of [picker + '\n\n', picker.replace('later\n\n', 'later\n')]) {
+      expect(bytesOf(nextBootAction(codexAdapter, frame))).toEqual(Buffer.from('2'))
+      expect(codexAdapter.isInputReady(frame)).toBe(false)
+      expect(nextNagAction(codexAdapter, frame).kind).toBe('none')
+    }
+  })
+
+  test('paused goal: partial frame, moved cursor, changed labels or another dialog get no keys', () => {
+    for (const frame of [
+      picker.slice(0, picker.indexOf('› 1.')),
+      picker.replace('› 1.', '  1.').replace('  2.', '› 2.'),
+      picker.replace('1. Resume goal', '1. Leave paused'),
+      picker.replace('2. Leave paused', '2. Replace goal'),
+      picker.replace('2. Leave paused', '3. Leave paused'),
+      picker.replace('Keep it paused', 'Perform some other action'),
+      picker.replace('enter select · esc back', 'enter continue · esc quit'),
+      picker.replace('Resume paused goal?', 'Replace goal?'),
+      picker + '\n› 1. Allow access\n  2. Deny\n  enter select · esc back',
+    ]) {
+      expect(nextBootAction(codexAdapter, frame).kind).toBe('wait')
+      expect(nextNagAction(codexAdapter, frame).kind).toBe('none')
+    }
+  })
+
+  test('reply quoting a picker is not interactive above either live composer', () => {
+    for (const glyph of ['›','»']) {
+      const frame = picker + '\n\n' + glyph + ' Ask Codex to do anything\n  ? for shortcuts'
+      expect(nextBootAction(codexAdapter, frame).kind).toBe('ready')
+      expect(nextNagAction(codexAdapter, frame).kind).toBe('none')
+    }
+  })
+
+  test('supervisor writes once on a highlighted resume, never on fresh boot or printed text', async () => {
+    const runDir = mkdtempSync('/tmp/goal-boot-')
+    const shim = join(runDir, 'tui')
+    const capture = (name: string) => join(runDir, name + '.keys')
+    const cases = ['resume', 'fresh', 'quote']
+    try {
+      // Keep the picker painted across two driver ticks, even after input.
+      writeFileSync(shim, '#!' + process.execPath + '\n' + [
+        'import {appendFileSync,writeFileSync} from "node:fs"',
+        'process.stdin.setRawMode(true)',
+        'process.stdin.on("data", b => appendFileSync(process.env.KEYS,b))',
+        'writeFileSync(process.env.KEYS,"")',
+        'process.stdout.write(process.env.FRAME)',
+      ].join('\n'), { mode: 0o700 })
+      for (const name of cases) {
+        const session = 'codex-' + name
+        const highlight = picker.replace('› 1.', '\x1b[1;44m› 1.\x1b[0m')
+        const host = await startSupervisorDaemon({ session, runtime: 'codex', runDir,
+          serve: { cwd: runDir, cols: 220, rows: 50, argv: [shim, name === 'fresh' ? 'start' : 'resume'],
+            env: { HOME: runDir, KEYS: capture(name), FRAME: name === 'quote' ? picker : highlight } } })
+        expect(host.state).toBe('started')
+      }
+      await Bun.sleep(4350)
+      expect(cases.map(name => readFileSync(capture(name), 'utf8'))).toEqual(['2', '', ''])
+    } finally {
+      for (const name of cases) killSession(runDir, 'codex-' + name)
+      await Bun.sleep(250)
+      rmSync(runDir, { recursive: true, force: true })
+    }
+  }, 12000)
+
   test('dir-trust → Enter (CR)', () => {
     const a = nextBootAction(codexAdapter, 'Do you trust the contents of this directory?\n  1. Yes, continue')
     expect(a.kind).toBe('dialog')

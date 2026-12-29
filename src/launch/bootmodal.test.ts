@@ -70,6 +70,17 @@ describe('boot fail-fast on an unrecognized modal', () => {
     expect(c.now()).toBeLessThanOrEqual(24_000)
   })
 
+  test('an unknown compact Codex picker fails fast without answering or becoming ready', async () => {
+    const frame = '  Resume paused goal?\n  Goal: sample\n› 1. Resume goal\n  2. Delete goal\n\n  enter select · esc back'
+    const c = clock()
+    const r = await waitHostReady(
+      { identity: 'codex-x', logDir: '/nonexistent', adapter: codexAdapter, bootDeadlineSecs: 240, modalStableSecs: 20 },
+      c.sleep, c.now, { alive: () => true, viewport: async () => frame },
+    )
+    expect(r.ready === false && r.bootModal?.option1).toBe('1. Resume goal')
+    expect(c.now()).toBeLessThanOrEqual(24_000)
+  })
+
   test('a CHANGING screen (still booting) never trips it; a KNOWN dialog is left to the boot-driver', async () => {
     let n = 0
     const c = clock()

@@ -248,7 +248,8 @@ export function genericBootPrompt(view: string): { content: string; option1: str
   while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
   const tail = lines.slice(-12)
   // A SELECT footer verb only — never a working-state hint like "esc to interrupt" (a booting composer).
-  const footerIdx = tail.findIndex(l => /\b(?:enter|esc)\s+to\s+(?:confirm|select|cancel|go back|resume|dismiss|continue|accept|exit|skip)\b/i.test(l))
+  const footerIdx = tail.findIndex(l => /^\s*enter select · esc back$/.test(l) ||
+    /\b(?:enter|esc)\s+to\s+(?:confirm|select|cancel|go back|resume|dismiss|continue|accept|exit|skip)\b/i.test(l))
   if (footerIdx < 0) return null
   const above = tail.slice(0, footerIdx)
   const cursorRow = [...above].reverse().find(l => /[❯›]\s*\S/.test(l))

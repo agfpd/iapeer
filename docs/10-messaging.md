@@ -103,6 +103,12 @@ This does not restart the host or press any key.
 
 Codex's startup placeholder composer (including `Resuming session…`, `loading`, or a new-thread splash without an initialized footer) is **not ready**. Both cold and warm delivery check readiness before paste. Bootstrap death before readiness returns a synchronous failure to the sender, preserving its normal fallback policy. Only a durable `prepared` record re-read after writer death, without a matching native receipt, proves the paste boundary was not entered. A scan snapshot or a `sending` record does not. Recovery defers changed checkpoints to the next pass and never replays the input. Existing cases where an old ready-gate already pasted into a booting TUI remain uncertain, even if bootstrap subsequently failed.
 
+**Resuming a Codex thread does not resume its paused goal.** During unattended
+startup, only the recognized `Resume paused goal?` menu with the explicit
+`2. Leave paused` choice receives a single digit `2`, never Enter. The menu
+is not a ready composer. The first input still needs its normal native
+receipt in the selected thread; clearing the menu is not delivery.
+
 A missing supervisor snapshot or a temporarily absent composer is not a send attempt. While still `prepared`, Codex delivery may start another observation within six seconds of the first, on the same hosting only. It stops on an occupied input, a recognized protected prompt, a viewer remaining attached during the wait, or a changed hosting. No paste is replayed. The acceptance record's optional `inputWait` summarizes the first and last observations, capture count and elapsed milliseconds, without screen text. A readiness refusal also includes those diagnostics in the error.
 
 The guarantee covers one routed send and core-owned retries, not independent business-equivalent sends with different IDs, caller transport failures before receiving an acknowledgement, or exactly-once external side effects of an interrupted agent turn. Native acceptance forbids blind automatic re-paste of that input. A positive provider refusal before any model work may authorize [cross-runtime transfer](23-failover.md), only after the old hosting ends and its native session is quarantined. Interrupted work with possible effects is reviewed rather than replayed.

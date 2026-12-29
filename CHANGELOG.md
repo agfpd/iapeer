@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Codex resume with a paused goal.** Unattended resume keeps the goal paused
+  and accepts the first Web or Telegram input in the original thread. Web
+  status also resolves interrupted preparations when the journal proves
+  dispatch never began. Neither path resends the message.
 - **Fleet follows the peer's own Codex turn.** Subagent rollouts and their
   copied history no longer start or end a peer's turn or raise a false mute
   notice. The watch also recovers turn markers behind large tool outputs.

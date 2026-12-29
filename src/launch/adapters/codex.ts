@@ -40,7 +40,7 @@
 // .sh:94-122 runs the currency gate OUTSIDE the tmux launch; it is not ported.)
 
 import { homedir } from 'os'
-import { codexInputReady, codexPromptGlyphs } from '../codexReadiness.ts'
+import { codexInputReady, codexPausedGoal, codexPromptGlyphs } from '../codexReadiness.ts'
 import { join } from 'path'
 import { existsSync, readdirSync, realpathSync, statSync } from 'fs'
 import { preSeedCodexHooksTrust } from '../codexHooksTrust.ts'
@@ -115,6 +115,8 @@ const CODEX_SELECT_GLYPH = '›'
 /** Does the pane carry a KNOWN codex boot dialog (update / dir-trust / hooks-review)? unknownBlockingModal
  *  returns null for these so they stay owned by the boot-driver and are never re-routed to a human. */
 function isKnownCodexBlockingSignature(pane: string): boolean {
+  const goal = codexPausedGoal(pane)
+  if (goal) return goal !== 'quoted'
   return codexUpdatePromptActive(pane) || codexDirTrustActive(pane) || codexHooksReviewActive(pane) || codexModelMigrationActive(pane)
 }
 
@@ -336,6 +338,12 @@ export const codexAdapter: RuntimeAdapter = {
    * on a stale dir-trust frame landed on this modal and opened the review panel.
    */
   bootDialogKeys(pane: string): string[] | null {
+    // BEFORE substring matches: goal text can itself quote trust prompts.
+    // Enter would activate the goal. A bare 2 commits "Leave paused".
+    const goal = codexPausedGoal(pane)
+    if (goal) return typeof goal === 'object' ? ['2'] : null
+    // An unrecognized variant must not inherit another prompt's keys.
+    if (pane.trimEnd().endsWith('enter select · esc back') && /Resume goal|Leave paused/.test(pane)) return null
     if (codexUpdatePromptActive(pane)) return ['2', 'Enter']
     if (codexDirTrustActive(pane)) return ['Enter']
     if (codexHooksReviewActive(pane)) return ['2']

@@ -43,7 +43,7 @@ import { opencodeControl } from '../opencode/control.ts'
 import { continuityRetirementPath, type ReloadReply } from './reload.ts'
 import { writeFileAtomic } from '../storage/index.ts'
 import { newStabilityGate, nagSignature, nextBootAction, nextNagAction, signatureStable, type BootPredicates, type NagPredicate } from './boot.ts'
-import { lastCodexPrompt } from '../launch/codexReadiness.ts'
+import { codexPausedGoal, lastCodexPrompt } from '../launch/codexReadiness.ts'
 import { composerOccupancyFromModel, modelToPlainText } from './render.ts'
 import { codexAdapter } from '../launch/adapters/codex.ts'
 import { claudeAdapter } from '../launch/adapters/claude.ts'
@@ -291,6 +291,7 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   // write's parse-callback; `writeSeq` bumps on every write so the drain can detect new arrivals mid-await.
   let writeChain: Promise<void> = Promise.resolve()
   let writeSeq = 0
+  let parsedSeq = 0
   let lastInputAt = 0
   let inputSeq = 0
   let brokerInFlight = false
@@ -420,8 +421,11 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
             }
           }
         }
-        writeSeq++ // a new write arrived (lets the attach drain detect bytes that land mid-await)
-        writeChain = new Promise<void>(resolve => xterm.write(buf, () => resolve())) // authoritative model (+ parse barrier) — RAW bytes
+        const seq = ++writeSeq
+        writeChain = new Promise<void>(resolve => xterm.write(buf, () => {
+          parsedSeq = seq
+          resolve()
+        }))
         // В24 — run capability detect/strip over the chunk PLUS any carried tail, holding back a trailing
         // INCOMPLETE escape for the next chunk so a query split across a pty read boundary is matched as a
         // whole. The model + pane-log above get the RAW bytes immediately; only the client-facing detect/
@@ -1032,25 +1036,33 @@ export function runSupervisorDaemon(opts: SupervisorDaemonOptions): void {
   if (bootAdapter) {
     const driveDeadline = Date.now() + BOOT_DRIVE_MS
     const driver = setInterval(() => {
-      if (down) {
+      // Bound even a permanently blocked or repainting menu (В21). Never
+      // act on a stale selector while newer PTY writes are awaiting parse.
+      if (down || Date.now() > driveDeadline) {
         clearInterval(driver)
         return
       }
-      if (fence) return
+      if (fence || (runtime === 'codex' && parsedSeq !== writeSeq)) return
       let action
       try {
         const enc = { appCursorKeys: xterm.modes.applicationCursorKeysMode }
-        action = nextBootAction(bootAdapter, modelToPlainText(xterm, cols, rows), enc)
+        const view = modelToPlainText(xterm, cols, rows)
+        action = nextBootAction(bootAdapter, view, enc)
+        if (runtime === 'codex' && action.kind === 'dialog') {
+          const menu = codexPausedGoal(view)
+          if (menu) {
+            // A live highlighted selector, not printed transcript text.
+            // Only before the first input on an unattended resume. Stop
+            // after this key, even if the same frame keeps repainting.
+            if (typeof menu !== 'object' || CMD[1] !== 'resume' || painted.size || inputSeq || dialog?.blocked) return
+            const screen = xterm.buffer.active
+            const cursor = screen.getLine(screen.baseY + menu.row)?.getCell(menu.col)
+            if (!cursor?.isBold() || cursor.isBgDefault()) return
+            clearInterval(driver)
+          }
+        }
       } catch {
         return // transient model read — retry next tick
-      }
-      // В21 — check the deadline FIRST, independent of the action. Previously the clearInterval only
-      // fired in the `else` branch, so a boot-dialog predicate that kept returning 'dialog' (a resume-
-      // picker whose layout changed after a claude update, a screen matching the dialog pattern) drove
-      // keystrokes into the pty EVERY tick for the whole session — the BOOT_DRIVE_MS backstop was dead.
-      if (Date.now() > driveDeadline) {
-        clearInterval(driver)
-        return
       }
       if (action.kind === 'dialog') child.terminal.write(action.bytes)
       else if (action.kind === 'ready') clearInterval(driver)
